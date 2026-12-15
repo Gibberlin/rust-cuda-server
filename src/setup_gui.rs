@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SETUP_GUI_PS1: &str = r#"
-param([string]$ConfigPath)
+$ConfigPath = $env:LLAMA_SETUP_CONFIG
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -211,7 +211,8 @@ $btnSave.Add_Click({
         temp         = $tempVal
     }
     $json = $cfgObj | ConvertTo-Json
-    [System.IO.File]::WriteAllText($ConfigPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    $targetCfg = if (-not [string]::IsNullOrWhiteSpace($env:LLAMA_SETUP_CONFIG)) { $env:LLAMA_SETUP_CONFIG } else { $ConfigPath }
+    [System.IO.File]::WriteAllText($targetCfg, $json, (New-Object System.Text.UTF8Encoding($false)))
     $script:saved = $true
     $form.Close()
 })
@@ -242,11 +243,8 @@ pub fn run_setup_gui(config_path: &Path) -> Result<bool, String> {
         .map_err(|e| format!("failed to launch setup GUI: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let script = format!(
-            "$ConfigPath = $env:LLAMA_SETUP_CONFIG\n{SETUP_GUI_PS1}"
-        );
         stdin
-            .write_all(script.as_bytes())
+            .write_all(SETUP_GUI_PS1.as_bytes())
             .map_err(|e| format!("failed to write setup GUI script: {e}"))?;
     }
 
