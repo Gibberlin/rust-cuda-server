@@ -1,0 +1,14 @@
+[package]
+name = "llama-rs-cuda"
+version = "0.1.0"
+edition = "2021"
+description = "Focused zero-dependency Rust + CUDA CLI inference engine for GGUF decoder-only transformers"
+
+[features]
+default = []
+cuda = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

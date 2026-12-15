@@ -1,0 +1,370 @@
+mod backend;
+mod gguf;
+mod mmap;
+mod model;
+mod quant;
+mod sampler;
+mod server;
+mod tokenizer;
+
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process;
+
+use backend::cpu_avx2::CpuAvx2Backend;
+use backend::cuda::is_cuda_compiled;
+use backend::Backend;
+use gguf::GgufFile;
+use model::{KvCache, Transformer};
+use sampler::{Sampler, SamplerConfig};
+use tokenizer::Tokenizer;
+
+struct CliArgs {
+    model_path: String,
+    prompt: Option<String>,
+    interactive: bool,
+    serve_port: Option<u16>,
+    max_tokens: usize,
+    n_ctx: Option<usize>,
+    n_gpu_layers: usize,
+    sampler: SamplerConfig,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(
+            "Usage: llama-rs-cuda -m <model.gguf> [-p <prompt>] [-i|--interactive] [--serve <port>] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
+                .to_string(),
+        );
+    }
+
+    let mut model_path = None;
+    let mut prompt = None;
+    let mut interactive = false;
+    let mut serve_port = None;
+    let mut max_tokens = 256usize;
+    let mut n_ctx = None;
+    let mut n_gpu_layers = 0usize;
+    let mut sampler = SamplerConfig::default();
+
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |idx: usize| -> Result<&str, String> {
+            args.get(idx + 1)
+                .map(|s| s.as_str())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "-m" | "--model" => {
+                model_path = Some(next(i)?.to_string());
+                i += 2;
+            }
+            "-p" | "--prompt" => {
+                prompt = Some(next(i)?.to_string());
+                i += 2;
+            }
+            "-i" | "--interactive" => {
+                interactive = true;
+                i += 1;
+            }
+            "--serve" => {
+                serve_port = Some(next(i)?.parse().map_err(|_| "invalid --serve port")?);
+                i += 2;
+            }
+            "-n" | "--n-predict" => {
+                max_tokens = next(i)?.parse().map_err(|_| "invalid -n")?;
+                i += 2;
+            }
+            "--ctx" => {
+                n_ctx = Some(next(i)?.parse().map_err(|_| "invalid --ctx")?);
+                i += 2;
+            }
+            "--ngl" => {
+                n_gpu_layers = next(i)?.parse().map_err(|_| "invalid --ngl")?;
+                i += 2;
+            }
+            "--temp" => {
+                sampler.temp = next(i)?.parse().map_err(|_| "invalid --temp")?;
+                i += 2;
+            }
+            "--top-k" => {
+                sampler.top_k = next(i)?.parse().map_err(|_| "invalid --top-k")?;
+                i += 2;
+            }
+            "--top-p" => {
+                sampler.top_p = next(i)?.parse().map_err(|_| "invalid --top-p")?;
+                i += 2;
+            }
+            "--min-p" => {
+                sampler.min_p = next(i)?.parse().map_err(|_| "invalid --min-p")?;
+                i += 2;
+            }
+            "--seed" => {
+                sampler.seed = next(i)?.parse().map_err(|_| "invalid --seed")?;
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    let model_path = model_path.ok_or_else(|| "missing required -m <model.gguf>".to_string())?;
+    let interactive = interactive || (prompt.is_none() && serve_port.is_none());
+    Ok(CliArgs {
+        model_path,
+        prompt,
+        interactive,
+        serve_port,
+        max_tokens,
+        n_ctx,
+        n_gpu_layers,
+        sampler,
+    })
+}
+
+fn generate_turn(
+    model: &Transformer,
+    tokenizer: &Tokenizer,
+    backend: &dyn Backend,
+    kv: &mut KvCache,
+    sampler: &mut Sampler,
+    prompt: &str,
+    max_tokens: usize,
+    pos: &mut usize,
+) {
+    let tokens = tokenizer.encode(prompt, *pos == 0);
+    if tokens.is_empty() {
+        return;
+    }
+
+    let mut logits = Vec::new();
+    for &tok in &tokens {
+        if *pos >= model.cfg.n_ctx {
+            break;
+        }
+        logits = model.forward_token(backend, kv, tok, *pos);
+        *pos += 1;
+    }
+
+    if logits.is_empty() {
+        return;
+    }
+
+    let mut stdout = io::stdout();
+    for _ in 0..max_tokens {
+        if *pos >= model.cfg.n_ctx {
+            break;
+        }
+        let next_tok = sampler.sample(&logits);
+        if Some(next_tok) == tokenizer.eos_id {
+            break;
+        }
+        let piece = tokenizer.decode_token(next_tok);
+        print!("{piece}");
+        let _ = stdout.flush();
+        logits = model.forward_token(backend, kv, next_tok, *pos);
+        *pos += 1;
+    }
+    println!();
+}
+
+fn main() {
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("{msg}");
+            process::exit(1);
+        }
+    };
+
+    let gguf = GgufFile::open(&cli.model_path).unwrap_or_else(|e| {
+        eprintln!("failed to open {}: {e}", cli.model_path);
+        process::exit(1);
+    });
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap_or_else(|e| {
+        eprintln!("failed to load tokenizer: {e}");
+        process::exit(1);
+    });
+    let model = Transformer::from_gguf(&gguf, cli.n_ctx, cli.n_gpu_layers).unwrap_or_else(|e| {
+        eprintln!("failed to load model: {e}");
+        process::exit(1);
+    });
+
+    let backend = CpuAvx2Backend::new();
+    eprintln!(
+        "loaded arch={} layers={} embd={} head={}/{} vocab={} ctx={} backend={} cuda_compiled={}",
+        model.cfg.arch,
+        model.cfg.n_layers,
+        model.cfg.n_embd,
+        model.cfg.n_head,
+        model.cfg.n_head_kv,
+        model.cfg.n_vocab,
+        model.cfg.n_ctx,
+        backend.name(),
+        is_cuda_compiled(),
+    );
+
+    if let Some(port) = cli.serve_port {
+        let srv_cfg = server::ServerConfig {
+            port,
+            model_id: server::model_id_from_path(&cli.model_path),
+            default_max_tokens: cli.max_tokens,
+            sampler: cli.sampler,
+        };
+        if let Err(e) = server::serve(&model, &tokenizer, &backend, &srv_cfg) {
+            eprintln!("server error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
+    let mut kv = KvCache::new(model.cfg.n_layers, model.cfg.n_ctx, kv_dim);
+    let mut sampler = Sampler::new(cli.sampler);
+    let mut pos = 0usize;
+
+    if let Some(ref prompt) = cli.prompt {
+        generate_turn(
+            &model,
+            &tokenizer,
+            &backend,
+            &mut kv,
+            &mut sampler,
+            prompt,
+            cli.max_tokens,
+            &mut pos,
+        );
+    }
+
+    if !cli.interactive {
+        return;
+    }
+
+    eprintln!("Interactive mode. Commands: /clear (reset context), /help, /exit");
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut line = String::new();
+
+    loop {
+        print!(">>> ");
+        let _ = stdout.flush();
+        line.clear();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("stdin error: {e}");
+                break;
+            }
+        }
+
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        match input {
+            "/exit" | "/quit" => break,
+            "/clear" | "/reset" => {
+                kv = KvCache::new(model.cfg.n_layers, model.cfg.n_ctx, kv_dim);
+                pos = 0;
+                eprintln!("[context cleared]");
+                continue;
+            }
+            "/help" => {
+                eprintln!("Commands: /clear (reset conversation), /exit (quit)");
+                continue;
+            }
+            _ => {}
+        }
+
+        if pos >= model.cfg.n_ctx {
+            eprintln!("[context full — type /clear to reset]");
+            continue;
+        }
+
+        generate_turn(
+            &model,
+            &tokenizer,
+            &backend,
+            &mut kv,
+            &mut sampler,
+            input,
+            cli.max_tokens,
+            &mut pos,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{dequantize_row_q4_0, dequantize_row_q8_0, f16_to_f32, f32_to_f16};
+
+    #[test]
+    fn f16_roundtrip_basic() {
+        for &v in &[0.0f32, 1.0, -1.0, 0.5, 3.5, -42.25] {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            assert!((v - back).abs() < 1e-2, "v={v} back={back}");
+        }
+    }
+
+    #[test]
+    fn q4_0_dequant_matches_layout() {
+        let mut raw = [0u8; 18];
+        let d = f32_to_f16(0.5);
+        raw[0..2].copy_from_slice(&d.to_le_bytes());
+        // nibble 8 -> 0, nibble 10 -> +2, nibble 6 -> -2
+        raw[2] = (10 << 4) | 6;
+        for b in &mut raw[3..18] {
+            *b = (8 << 4) | 8;
+        }
+        let mut out = [0.0f32; 32];
+        dequantize_row_q4_0(&raw, &mut out);
+        assert!((out[0] - (-1.0)).abs() < 1e-4);
+        assert!((out[16] - 1.0).abs() < 1e-4);
+        assert!((out[1] - 0.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn q8_0_dequant_matches_layout() {
+        let mut raw = [0u8; 34];
+        let d = f32_to_f16(0.25);
+        raw[0..2].copy_from_slice(&d.to_le_bytes());
+        raw[2] = 4u8;
+        raw[3] = (-8i8) as u8;
+        let mut out = [0.0f32; 32];
+        dequantize_row_q8_0(&raw, &mut out);
+        assert!((out[0] - 1.0).abs() < 1e-4);
+        assert!((out[1] - (-2.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sampler_greedy_picks_max() {
+        let mut s = Sampler::new(SamplerConfig {
+            temp: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(s.sample(&[-1.0, 3.5, 2.0, 0.0]), 1);
+    }
+
+    #[test]
+    fn cpu_backend_rmsnorm_and_silu() {
+        let backend = CpuAvx2Backend::new();
+        let x = [3.0f32, 4.0];
+        let w = [1.0f32, 2.0];
+        let mut out = [0.0f32; 2];
+        backend.rmsnorm(&x, &w, 0.0, &mut out);
+        let rms = ((9.0f32 + 16.0) / 2.0).sqrt();
+        assert!((out[0] - (3.0 / rms)).abs() < 1e-5);
+        assert!((out[1] - (8.0 / rms)).abs() < 1e-5);
+
+        let mut gate = [0.0f32, 2.0];
+        let up = [5.0f32, 3.0];
+        backend.silu_mul_inplace(&mut gate, &up);
+        assert!((gate[0] - 0.0).abs() < 1e-5);
+        let expected = (2.0f32 / (1.0 + (-2.0f32).exp())) * 3.0;
+        assert!((gate[1] - expected).abs() < 1e-5);
+    }
+}

@@ -1,0 +1,302 @@
+use crate::backend::Backend;
+use crate::gguf::{GgufError, GgufFile, TensorInfo};
+use crate::quant::{bf16_to_f32, dequantize_row_q4_0, dequantize_row_q8_0, f16_to_f32, f32_to_f16, GgmlType};
+
+#[derive(Debug, Clone)]
+pub struct ModelConfig {
+    pub arch: String,
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub n_vocab: usize,
+    pub n_ctx: usize,
+    pub rms_eps: f32,
+    pub rope_freq_base: f32,
+}
+
+pub struct LayerWeights<'a> {
+    pub attn_norm: &'a [u8],
+    pub attn_norm_ty: GgmlType,
+    pub wq: TensorView<'a>,
+    pub wk: TensorView<'a>,
+    pub wv: TensorView<'a>,
+    pub wo: TensorView<'a>,
+    pub bq: Option<TensorView<'a>>,
+    pub bk: Option<TensorView<'a>>,
+    pub bv: Option<TensorView<'a>>,
+    pub ffn_norm: &'a [u8],
+    pub ffn_norm_ty: GgmlType,
+    pub w_gate: TensorView<'a>,
+    pub w_up: TensorView<'a>,
+    pub w_down: TensorView<'a>,
+    pub on_gpu: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct TensorView<'a> {
+    pub data: &'a [u8],
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+pub struct KvCache {
+    pub k: Vec<Vec<u16>>,
+    pub v: Vec<Vec<u16>>,
+    pub max_seq: usize,
+    pub kv_dim: usize,
+}
+
+impl KvCache {
+    pub fn new(n_layers: usize, max_seq: usize, kv_dim: usize) -> Self {
+        Self {
+            k: (0..n_layers).map(|_| vec![0u16; max_seq * kv_dim]).collect(),
+            v: (0..n_layers).map(|_| vec![0u16; max_seq * kv_dim]).collect(),
+            max_seq,
+            kv_dim,
+        }
+    }
+}
+
+pub struct Transformer<'a> {
+    pub cfg: ModelConfig,
+    pub token_embd: TensorView<'a>,
+    pub output_norm: &'a [u8],
+    pub output_norm_ty: GgmlType,
+    pub output: TensorView<'a>,
+    pub layers: Vec<LayerWeights<'a>>,
+}
+
+impl<'a> Transformer<'a> {
+    pub fn from_gguf(gguf: &'a GgufFile, n_ctx_override: Option<usize>, n_gpu_layers: usize) -> Result<Self, GgufError> {
+        let arch = gguf.arch().to_string();
+        let get_u = |suffix: &str| -> Result<usize, GgufError> {
+            let key = format!("{arch}.{suffix}");
+            gguf.metadata
+                .get(&key)
+                .and_then(|v| v.as_usize())
+                .ok_or_else(|| GgufError(format!("missing metadata key {key}")))
+        };
+
+        let n_layers = get_u("block_count")?;
+        let n_embd = get_u("embedding_length")?;
+        let n_ff = get_u("feed_forward_length")?;
+        let n_head = get_u("attention.head_count")?;
+        let n_head_kv = gguf
+            .metadata
+            .get(&format!("{arch}.attention.head_count_kv"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(n_head);
+        let head_dim = gguf
+            .metadata
+            .get(&format!("{arch}.attention.key_length"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(n_embd / n_head);
+        let n_ctx_train = gguf
+            .metadata
+            .get(&format!("{arch}.context_length"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(2048);
+        let n_ctx = n_ctx_override.unwrap_or(n_ctx_train.min(4096));
+        let rms_eps = gguf
+            .metadata
+            .get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1e-5);
+        let rope_freq_base = gguf
+            .metadata
+            .get(&format!("{arch}.rope.freq_base"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(10000.0);
+
+        let token_embd = tensor_view(gguf, "token_embd.weight")?;
+        let n_vocab = token_embd.rows;
+        let output_norm_info = tensor_info(gguf, "output_norm.weight")?;
+        let output_norm = gguf.tensor_bytes(output_norm_info)?;
+        let output = tensor_view(gguf, "output.weight").unwrap_or(token_embd);
+
+        let mut layers = Vec::with_capacity(n_layers);
+        for i in 0..n_layers {
+            let attn_norm_info = tensor_info(gguf, &format!("blk.{i}.attn_norm.weight"))?;
+            let ffn_norm_info = tensor_info(gguf, &format!("blk.{i}.ffn_norm.weight"))?;
+
+            layers.push(LayerWeights {
+                attn_norm: gguf.tensor_bytes(attn_norm_info)?,
+                attn_norm_ty: attn_norm_info.ggml_type,
+                wq: tensor_view(gguf, &format!("blk.{i}.attn_q.weight"))?,
+                wk: tensor_view(gguf, &format!("blk.{i}.attn_k.weight"))?,
+                wv: tensor_view(gguf, &format!("blk.{i}.attn_v.weight"))?,
+                wo: tensor_view(gguf, &format!("blk.{i}.attn_output.weight"))?,
+                bq: tensor_view(gguf, &format!("blk.{i}.attn_q.bias")).ok(),
+                bk: tensor_view(gguf, &format!("blk.{i}.attn_k.bias")).ok(),
+                bv: tensor_view(gguf, &format!("blk.{i}.attn_v.bias")).ok(),
+                ffn_norm: gguf.tensor_bytes(ffn_norm_info)?,
+                ffn_norm_ty: ffn_norm_info.ggml_type,
+                w_gate: tensor_view(gguf, &format!("blk.{i}.ffn_gate.weight"))?,
+                w_up: tensor_view(gguf, &format!("blk.{i}.ffn_up.weight"))?,
+                w_down: tensor_view(gguf, &format!("blk.{i}.ffn_down.weight"))?,
+                on_gpu: i < n_gpu_layers,
+            });
+        }
+
+        Ok(Self {
+            cfg: ModelConfig {
+                arch,
+                n_layers,
+                n_embd,
+                n_ff,
+                n_head,
+                n_head_kv,
+                head_dim,
+                n_vocab,
+                n_ctx,
+                rms_eps,
+                rope_freq_base,
+            },
+            token_embd,
+            output_norm,
+            output_norm_ty: output_norm_info.ggml_type,
+            output,
+            layers,
+        })
+    }
+
+    pub fn forward_token(&self, backend: &dyn Backend, kv: &mut KvCache, token: u32, pos: usize) -> Vec<f32> {
+        let d = self.cfg.n_embd;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+
+        let mut x = vec![0.0f32; d];
+        embed_row(&self.token_embd, token as usize, &mut x);
+
+        let mut xb = vec![0.0f32; d];
+        let mut q = vec![0.0f32; q_dim];
+        let mut k = vec![0.0f32; kv_dim];
+        let mut v = vec![0.0f32; kv_dim];
+        let mut attn_out = vec![0.0f32; q_dim];
+        let mut proj = vec![0.0f32; d];
+        let mut gate = vec![0.0f32; self.cfg.n_ff];
+        let mut up = vec![0.0f32; self.cfg.n_ff];
+        let mut norm_w = vec![0.0f32; d];
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            read_f32_slice(layer.attn_norm, layer.attn_norm_ty, &mut norm_w);
+            backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
+
+            backend.matvec(&layer.wq, &xb, &mut q);
+            backend.matvec(&layer.wk, &xb, &mut k);
+            backend.matvec(&layer.wv, &xb, &mut v);
+
+            if let Some(bq) = &layer.bq {
+                add_bias(bq, &mut q);
+            }
+            if let Some(bk) = &layer.bk {
+                add_bias(bk, &mut k);
+            }
+            if let Some(bv) = &layer.bv {
+                add_bias(bv, &mut v);
+            }
+
+            backend.rope(&mut q, self.cfg.n_head, self.cfg.head_dim, pos, self.cfg.rope_freq_base);
+            backend.rope(&mut k, self.cfg.n_head_kv, self.cfg.head_dim, pos, self.cfg.rope_freq_base);
+
+            let kv_offset = pos * kv_dim;
+            for j in 0..kv_dim {
+                kv.k[l][kv_offset + j] = f32_to_f16(k[j]);
+                kv.v[l][kv_offset + j] = f32_to_f16(v[j]);
+            }
+
+            backend.gqa_attention(
+                &q,
+                &kv.k[l][..(pos + 1) * kv_dim],
+                &kv.v[l][..(pos + 1) * kv_dim],
+                pos + 1,
+                self.cfg.n_head,
+                self.cfg.n_head_kv,
+                self.cfg.head_dim,
+                &mut attn_out,
+            );
+
+            backend.matvec(&layer.wo, &attn_out, &mut proj);
+            backend.add_inplace(&mut x, &proj);
+
+            read_f32_slice(layer.ffn_norm, layer.ffn_norm_ty, &mut norm_w);
+            backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
+
+            backend.matvec(&layer.w_gate, &xb, &mut gate);
+            backend.matvec(&layer.w_up, &xb, &mut up);
+            backend.silu_mul_inplace(&mut gate, &up);
+            backend.matvec(&layer.w_down, &gate, &mut proj);
+            backend.add_inplace(&mut x, &proj);
+        }
+
+        read_f32_slice(self.output_norm, self.output_norm_ty, &mut norm_w);
+        backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
+
+        let mut logits = vec![0.0f32; self.cfg.n_vocab];
+        backend.matvec(&self.output, &xb, &mut logits);
+        logits
+    }
+}
+
+fn tensor_info<'a>(gguf: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, GgufError> {
+    gguf.tensors
+        .get(name)
+        .ok_or_else(|| GgufError(format!("missing tensor {name}")))
+}
+
+fn tensor_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<TensorView<'a>, GgufError> {
+    let info = tensor_info(gguf, name)?;
+    let data = gguf.tensor_bytes(info)?;
+    let cols = info.dims.first().copied().unwrap_or(1);
+    let rows = info.dims.get(1).copied().unwrap_or(1);
+    Ok(TensorView {
+        data,
+        ty: info.ggml_type,
+        rows,
+        cols,
+    })
+}
+
+fn embed_row(emb: &TensorView<'_>, row: usize, dst: &mut [f32]) {
+    let row_bytes = emb.ty.row_bytes(emb.cols);
+    let slice = &emb.data[row * row_bytes..(row + 1) * row_bytes];
+    read_f32_slice(slice, emb.ty, dst);
+}
+
+fn add_bias(bias: &TensorView<'_>, dst: &mut [f32]) {
+    let mut tmp = vec![0.0f32; dst.len()];
+    read_f32_slice(bias.data, bias.ty, &mut tmp);
+    for (d, b) in dst.iter_mut().zip(tmp.iter()) {
+        *d += *b;
+    }
+}
+
+fn read_f32_slice(src: &[u8], ty: GgmlType, dst: &mut [f32]) {
+    match ty {
+        GgmlType::F32 => {
+            for (i, d) in dst.iter_mut().enumerate() {
+                let b = &src[i * 4..(i + 1) * 4];
+                *d = f32::from_le_bytes(b.try_into().unwrap());
+            }
+        }
+        GgmlType::F16 => {
+            for (i, d) in dst.iter_mut().enumerate() {
+                let b = &src[i * 2..(i + 1) * 2];
+                *d = f16_to_f32(u16::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+        GgmlType::BF16 => {
+            for (i, d) in dst.iter_mut().enumerate() {
+                let b = &src[i * 2..(i + 1) * 2];
+                *d = bf16_to_f32(u16::from_le_bytes(b.try_into().unwrap()));
+            }
+        }
+        GgmlType::Q4_0 => dequantize_row_q4_0(src, dst),
+        GgmlType::Q8_0 => dequantize_row_q8_0(src, dst),
+        GgmlType::Q4K => panic!("Q4_K row dequantization not yet implemented in minimal scaffold"),
+    }
+}
