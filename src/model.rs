@@ -1,6 +1,9 @@
 use crate::backend::Backend;
 use crate::gguf::{GgufError, GgufFile, TensorInfo};
-use crate::quant::{bf16_to_f32, dequantize_row_q4_0, dequantize_row_q8_0, f16_to_f32, f32_to_f16, GgmlType};
+use crate::quant::{
+    bf16_to_f32, dequantize_row_q4_0, dequantize_row_q4_k, dequantize_row_q6_k, dequantize_row_q8_0,
+    f16_to_f32, f32_to_f16, GgmlType,
+};
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -17,12 +20,20 @@ pub struct ModelConfig {
     pub rope_freq_base: f32,
 }
 
+pub enum QkvProj<'a> {
+    Separate {
+        wq: TensorView<'a>,
+        wk: TensorView<'a>,
+        wv: TensorView<'a>,
+    },
+    Fused(TensorView<'a>),
+}
+
 pub struct LayerWeights<'a> {
     pub attn_norm: &'a [u8],
     pub attn_norm_ty: GgmlType,
-    pub wq: TensorView<'a>,
-    pub wk: TensorView<'a>,
-    pub wv: TensorView<'a>,
+    pub qkv: QkvProj<'a>,
+    pub attn_gate: Option<TensorView<'a>>,
     pub wo: TensorView<'a>,
     pub bq: Option<TensorView<'a>>,
     pub bk: Option<TensorView<'a>>,
@@ -32,6 +43,9 @@ pub struct LayerWeights<'a> {
     pub w_gate: TensorView<'a>,
     pub w_up: TensorView<'a>,
     pub w_down: TensorView<'a>,
+    pub rope_dim: usize,
+    pub rope_freq_base: f32,
+    pub sliding_window: Option<usize>,
     pub on_gpu: bool,
 }
 
@@ -111,6 +125,30 @@ impl<'a> Transformer<'a> {
             .get(&format!("{arch}.rope.freq_base"))
             .and_then(|v| v.as_f32())
             .unwrap_or(10000.0);
+        let rope_dim = gguf
+            .metadata
+            .get(&format!("{arch}.rope.dimension_count"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(head_dim);
+        let rope_freq_base_swa = gguf
+            .metadata
+            .get(&format!("{arch}.rope.freq_base_swa"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(rope_freq_base);
+        let rope_dim_swa = gguf
+            .metadata
+            .get(&format!("{arch}.rope.dimension_count_swa"))
+            .and_then(|v| v.as_usize())
+            .unwrap_or(rope_dim);
+        let swa_window = gguf
+            .metadata
+            .get(&format!("{arch}.attention.sliding_window"))
+            .and_then(|v| v.as_usize())
+            .filter(|&w| w > 0);
+        let swa_pattern = gguf
+            .metadata
+            .get(&format!("{arch}.attention.sliding_window_pattern"))
+            .and_then(|v| v.as_array());
 
         let token_embd = tensor_view(gguf, "token_embd.weight")?;
         let n_vocab = token_embd.rows;
@@ -122,13 +160,25 @@ impl<'a> Transformer<'a> {
         for i in 0..n_layers {
             let attn_norm_info = tensor_info(gguf, &format!("blk.{i}.attn_norm.weight"))?;
             let ffn_norm_info = tensor_info(gguf, &format!("blk.{i}.ffn_norm.weight"))?;
+            let qkv = if let Ok(fused) = tensor_view(gguf, &format!("blk.{i}.attn_qkv.weight")) {
+                QkvProj::Fused(fused)
+            } else {
+                QkvProj::Separate {
+                    wq: tensor_view(gguf, &format!("blk.{i}.attn_q.weight"))?,
+                    wk: tensor_view(gguf, &format!("blk.{i}.attn_k.weight"))?,
+                    wv: tensor_view(gguf, &format!("blk.{i}.attn_v.weight"))?,
+                }
+            };
+            let is_swa = swa_pattern
+                .and_then(|arr| arr.get(i))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             layers.push(LayerWeights {
                 attn_norm: gguf.tensor_bytes(attn_norm_info)?,
                 attn_norm_ty: attn_norm_info.ggml_type,
-                wq: tensor_view(gguf, &format!("blk.{i}.attn_q.weight"))?,
-                wk: tensor_view(gguf, &format!("blk.{i}.attn_k.weight"))?,
-                wv: tensor_view(gguf, &format!("blk.{i}.attn_v.weight"))?,
+                qkv,
+                attn_gate: tensor_view(gguf, &format!("blk.{i}.attn_gate.weight")).ok(),
                 wo: tensor_view(gguf, &format!("blk.{i}.attn_output.weight"))?,
                 bq: tensor_view(gguf, &format!("blk.{i}.attn_q.bias")).ok(),
                 bk: tensor_view(gguf, &format!("blk.{i}.attn_k.bias")).ok(),
@@ -138,6 +188,9 @@ impl<'a> Transformer<'a> {
                 w_gate: tensor_view(gguf, &format!("blk.{i}.ffn_gate.weight"))?,
                 w_up: tensor_view(gguf, &format!("blk.{i}.ffn_up.weight"))?,
                 w_down: tensor_view(gguf, &format!("blk.{i}.ffn_down.weight"))?,
+                rope_dim: if is_swa { rope_dim_swa } else { rope_dim },
+                rope_freq_base: if is_swa { rope_freq_base_swa } else { rope_freq_base },
+                sliding_window: if is_swa { swa_window } else { None },
                 on_gpu: i < n_gpu_layers,
             });
         }
@@ -173,9 +226,11 @@ impl<'a> Transformer<'a> {
         embed_row(&self.token_embd, token as usize, &mut x);
 
         let mut xb = vec![0.0f32; d];
+        let mut qkv_buf = vec![0.0f32; q_dim + 2 * kv_dim];
         let mut q = vec![0.0f32; q_dim];
         let mut k = vec![0.0f32; kv_dim];
         let mut v = vec![0.0f32; kv_dim];
+        let mut head_gates = vec![0.0f32; self.cfg.n_head];
         let mut attn_out = vec![0.0f32; q_dim];
         let mut proj = vec![0.0f32; d];
         let mut gate = vec![0.0f32; self.cfg.n_ff];
@@ -186,9 +241,19 @@ impl<'a> Transformer<'a> {
             read_f32_slice(layer.attn_norm, layer.attn_norm_ty, &mut norm_w);
             backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
 
-            backend.matvec(&layer.wq, &xb, &mut q);
-            backend.matvec(&layer.wk, &xb, &mut k);
-            backend.matvec(&layer.wv, &xb, &mut v);
+            match &layer.qkv {
+                QkvProj::Separate { wq, wk, wv } => {
+                    backend.matvec(wq, &xb, &mut q);
+                    backend.matvec(wk, &xb, &mut k);
+                    backend.matvec(wv, &xb, &mut v);
+                }
+                QkvProj::Fused(wqkv) => {
+                    backend.matvec(wqkv, &xb, &mut qkv_buf);
+                    q.copy_from_slice(&qkv_buf[..q_dim]);
+                    k.copy_from_slice(&qkv_buf[q_dim..q_dim + kv_dim]);
+                    v.copy_from_slice(&qkv_buf[q_dim + kv_dim..]);
+                }
+            }
 
             if let Some(bq) = &layer.bq {
                 add_bias(bq, &mut q);
@@ -200,8 +265,8 @@ impl<'a> Transformer<'a> {
                 add_bias(bv, &mut v);
             }
 
-            backend.rope(&mut q, self.cfg.n_head, self.cfg.head_dim, pos, self.cfg.rope_freq_base);
-            backend.rope(&mut k, self.cfg.n_head_kv, self.cfg.head_dim, pos, self.cfg.rope_freq_base);
+            backend.rope(&mut q, self.cfg.n_head, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base);
+            backend.rope(&mut k, self.cfg.n_head_kv, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base);
 
             let kv_offset = pos * kv_dim;
             for j in 0..kv_dim {
@@ -217,8 +282,20 @@ impl<'a> Transformer<'a> {
                 self.cfg.n_head,
                 self.cfg.n_head_kv,
                 self.cfg.head_dim,
+                layer.sliding_window,
                 &mut attn_out,
             );
+
+            if let Some(attn_gate) = &layer.attn_gate {
+                backend.matvec(attn_gate, &xb, &mut head_gates);
+                for (h, &g_raw) in head_gates.iter().enumerate() {
+                    let g = 1.0 / (1.0 + (-g_raw).exp());
+                    let head_slice = &mut attn_out[h * self.cfg.head_dim..(h + 1) * self.cfg.head_dim];
+                    for v in head_slice {
+                        *v *= g;
+                    }
+                }
+            }
 
             backend.matvec(&layer.wo, &attn_out, &mut proj);
             backend.add_inplace(&mut x, &proj);
@@ -297,6 +374,7 @@ fn read_f32_slice(src: &[u8], ty: GgmlType, dst: &mut [f32]) {
         }
         GgmlType::Q4_0 => dequantize_row_q4_0(src, dst),
         GgmlType::Q8_0 => dequantize_row_q8_0(src, dst),
-        GgmlType::Q4K => panic!("Q4_K row dequantization not yet implemented in minimal scaffold"),
+        GgmlType::Q4K => dequantize_row_q4_k(src, dst),
+        GgmlType::Q6K => dequantize_row_q6_k(src, dst),
     }
 }

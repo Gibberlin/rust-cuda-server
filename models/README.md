@@ -22,4 +22,4 @@ This builds `target\release\llama-rs-cuda.exe` once (auto-enabling CUDA if `nvcc
 .\target\release\llama-rs-cuda.exe -m models\your-model.gguf --ngl 20 --serve 8080
 ```
 
-Supported format: **GGUF v3** (LLaMA / Qwen2 decoder-only architectures with `F32`, `F16`, `Q8_0`, or `Q4_0` tensors).
+Supported format: **GGUF v3** (`llama`, `qwen2`, and `spark2_5` architectures with `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, or `Q6_K` tensors). Not supported: `Q2_K`, `Q3_K`, `Q5_K`, `IQ*` quants, MoE, or multimodal/vision models.

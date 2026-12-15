@@ -7,6 +7,7 @@ pub enum GgmlType {
     Q4_0 = 2,
     Q8_0 = 8,
     Q4K = 12,
+    Q6K = 14,
     BF16 = 30,
 }
 
@@ -18,6 +19,7 @@ impl GgmlType {
             2 => Some(Self::Q4_0),
             8 => Some(Self::Q8_0),
             12 => Some(Self::Q4K),
+            14 => Some(Self::Q6K),
             30 => Some(Self::BF16),
             _ => None,
         }
@@ -27,7 +29,7 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
             Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q4K => 256,
+            Self::Q4K | Self::Q6K => 256,
         }
     }
 
@@ -38,6 +40,7 @@ impl GgmlType {
             Self::Q4_0 => std::mem::size_of::<BlockQ4_0>(),
             Self::Q8_0 => std::mem::size_of::<BlockQ8_0>(),
             Self::Q4K => 144,
+            Self::Q6K => 210,
         }
     }
 
@@ -50,6 +53,7 @@ impl GgmlType {
 
 pub const QK4_0: usize = 32;
 pub const QK8_0: usize = 32;
+pub const QK_K: usize = 256;
 
 /// Matches block_q4_0 in ggml/src/ggml-common.h (2 + 16 = 18 bytes).
 #[repr(C, packed)]
@@ -160,6 +164,84 @@ pub fn dequantize_row_q8_0(src: &[u8], dst: &mut [f32]) {
         let out = &mut dst[b * QK8_0..(b + 1) * QK8_0];
         for j in 0..QK8_0 {
             out[j] = (block_ptr.qs[j] as f32) * d;
+        }
+    }
+}
+
+#[inline]
+pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+pub fn dequantize_row_q4_k(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(dst.len() % QK_K, 0);
+    let n_blocks = dst.len() / QK_K;
+    assert!(src.len() >= n_blocks * 144);
+
+    for b in 0..n_blocks {
+        let blk = &src[b * 144..(b + 1) * 144];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let min = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        let mut is = 0usize;
+        for (il, q_chunk) in qs.chunks_exact(32).enumerate() {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let min1 = min * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let min2 = min * (m2 as f32);
+            let base = il * 64;
+            for l in 0..32 {
+                out[base + l] = d1 * ((q_chunk[l] & 0x0F) as f32) - min1;
+                out[base + 32 + l] = d2 * ((q_chunk[l] >> 4) as f32) - min2;
+            }
+            is += 2;
+        }
+    }
+}
+
+pub fn dequantize_row_q6_k(src: &[u8], dst: &mut [f32]) {
+    assert_eq!(dst.len() % QK_K, 0);
+    let n_blocks = dst.len() / QK_K;
+    assert!(src.len() >= n_blocks * 210);
+
+    for b in 0..n_blocks {
+        let blk = &src[b * 210..(b + 1) * 210];
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let scales = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let out = &mut dst[b * QK_K..(b + 1) * QK_K];
+
+        for half in 0..2 {
+            let ql_h = &ql[half * 64..(half + 1) * 64];
+            let qh_h = &qh[half * 32..(half + 1) * 32];
+            let sc_h = &scales[half * 8..(half + 1) * 8];
+            let y = &mut out[half * 128..(half + 1) * 128];
+
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql_h[l] & 0x0F) | ((qh_h[l] & 0x03) << 4)) as i32) - 32;
+                let q2 = (((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 0x03) << 4)) as i32) - 32;
+                let q3 = (((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) as i32) - 32;
+                let q4 = (((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) as i32) - 32;
+
+                y[l] = d * ((sc_h[is] as i8) as f32) * (q1 as f32);
+                y[l + 32] = d * ((sc_h[is + 2] as i8) as f32) * (q2 as f32);
+                y[l + 64] = d * ((sc_h[is + 4] as i8) as f32) * (q3 as f32);
+                y[l + 96] = d * ((sc_h[is + 6] as i8) as f32) * (q4 as f32);
+            }
         }
     }
 }

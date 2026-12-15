@@ -7,12 +7,12 @@ Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring
 1. **GGUF mmap loader** (`src/mmap.rs`, `src/gguf.rs`, `src/quant.rs`):
    - Zero-copy read-only memory mapping (`CreateFileMappingW`/`MapViewOfFile` on Windows, `mmap` on Unix).
    - GGUF v3 header, metadata KV, and tensor descriptor parser.
-   - `F32`, `F16`, `Q8_0`, and `Q4_0` block layouts matching `ggml-common.h`.
+   - `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` block layouts matching `ggml-common.h`.
 2. **Tokenizer + sampler** (`src/tokenizer.rs`, `src/sampler.rs`):
    - Reads `tokenizer.ggml.tokens`, `tokenizer.ggml.scores`, `tokenizer.ggml.merges`, and BOS/EOS IDs directly from GGUF metadata.
    - Temperature, Top-K, Top-P, Min-P, and xorshift64 sampling.
 3. **Transformer forward pass + KV cache** (`src/model.rs`):
-   - Decoder-only LLaMA / Qwen2 architecture: RMSNorm, RoPE, Grouped-Query Attention (GQA), SwiGLU MLP, and F16/F32 KV cache.
+   - Decoder-only LLaMA / Qwen2 / Spark2.5 architectures: RMSNorm, full & partial RoPE, Grouped-Query Attention (GQA), Sliding Window Attention (SWA), per-head attention gate (`attn_gate`), fused `attn_qkv` or separate `attn_q`/`k`/`v`, SwiGLU MLP, and F16 KV cache.
    - Layer-level `--ngl` split plan for hybrid RAM/VRAM offloading (useful on 4 GB VRAM GPUs like RTX 3050).
 4. **CUDA kernels + x86_64 AVX2 CPU fallback** (`cuda/kernels.cu`, `src/backend/`):
    - Focused CUDA kernels (`rmsnorm_f32`, `rope_f32`, `matvec_q4_0_f32`, `matvec_q8_0_f32`, `matvec_f16_f32`, `silu_mul_f32`, `add_residual_f32`, `kv_cache_update_f16`, `flash_decode_gqa_f32`).
@@ -27,7 +27,24 @@ Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring
 
 ### Common
 - **Rust toolchain** (1.75+ recommended) via [rustup](https://rustup.rs/).
-- A **GGUF v3** model (`F32`, `F16`, `Q8_0`, or `Q4_0`, LLaMA / Qwen2 architecture) placed in `models/`.
+- A **GGUF v3** model placed in `models/` (see **Supported & Unsupported Models** below).
+
+---
+
+## Supported & Unsupported Models
+
+### Supported
+- **Container:** GGUF v3
+- **Quantizations / Tensor Types:** `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K` (e.g. `Q4_K_M` / `Q4_K_S`), and `Q6_K`
+- **Architectures:**
+  - `llama` (LLaMA / LLaMA 2 / LLaMA 3 / TinyLlama / SmolLM)
+  - `qwen2` (Qwen2 / Qwen2.5)
+  - `spark2_5` (e.g. `Spark-X2.6-4B-Q4_K_M.gguf` — fused `attn_qkv.weight`, `attn_gate.weight`, partial RoPE, and sliding window attention)
+
+### Not Supported
+- **Other Quantizations:** `Q2_K`, `Q3_K_*`, `Q5_K_*`, `Q4_1`, `Q5_0`, `Q5_1`, and `IQ*` / `TQ*` formats (e.g. `IQ4_XS`, `IQ3_M`).
+- **Other Architectures:** Mixture-of-Experts (MoE) models, encoder-decoder / BERT models, Mamba / SSM hybrids, and vision/multimodal projectors (`mmproj`).
+- **Note on CUDA vs CPU:** `Q4_K`, `Q6_K`, and `BF16` run on the CPU AVX2/scalar path; CUDA kernels target `F16`, `Q4_0`, and `Q8_0`.
 
 ### Windows
 - **Visual Studio 2022** (or **Build Tools for Visual Studio 2022**) with the **Desktop development with C++** workload:

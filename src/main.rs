@@ -170,7 +170,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut model_path = saved.model_path;
     let mut prompt = None;
     let mut interactive = false;
-    let mut serve_port = saved.serve_port;
+    let mut serve_port = if has_model_flag { None } else { saved.serve_port };
     let mut explicit_serve = false;
     let mut max_tokens = saved.max_tokens.unwrap_or(256);
     let mut n_ctx = saved.n_ctx;
@@ -449,7 +449,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::{dequantize_row_q4_0, dequantize_row_q8_0, f16_to_f32, f32_to_f16};
+    use crate::quant::{
+        dequantize_row_q4_0, dequantize_row_q4_k, dequantize_row_q6_k, dequantize_row_q8_0,
+        f16_to_f32, f32_to_f16,
+    };
 
     #[test]
     fn f16_roundtrip_basic() {
@@ -488,6 +491,29 @@ mod tests {
         dequantize_row_q8_0(&raw, &mut out);
         assert!((out[0] - 1.0).abs() < 1e-4);
         assert!((out[1] - (-2.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn q4_k_and_q6_k_dequant_basic() {
+        let mut q4k = [0u8; 144];
+        q4k[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        q4k[2..4].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        q4k[4] = 2; // sc1 = 2
+        q4k[8] = 1; // m1 = 1
+        q4k[16] = (4 << 4) | 3; // lo=3, hi=4
+        let mut out = [0.0f32; 256];
+        dequantize_row_q4_k(&q4k, &mut out);
+        // out[0] = 1.0 * 2 * 3 - 0.5 * 1 = 5.5
+        assert!((out[0] - 5.5).abs() < 1e-3);
+
+        let mut q6k = [0u8; 210];
+        q6k[208..210].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        q6k[192] = 2u8; // scale[0] = 2
+        q6k[0] = 0x05; // low nibble 5, qh=0 => q1 = 5 - 32 = -27
+        let mut out6 = [0.0f32; 256];
+        dequantize_row_q6_k(&q6k, &mut out6);
+        // out6[0] = 0.5 * 2 * (-27) = -27.0
+        assert!((out6[0] - (-27.0)).abs() < 1e-3);
     }
 
     #[test]

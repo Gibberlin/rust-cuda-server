@@ -1,6 +1,6 @@
 use crate::backend::Backend;
 use crate::model::TensorView;
-use crate::quant::{bf16_to_f32, f16_to_f32, BlockQ4_0, BlockQ8_0, GgmlType, QK4_0, QK8_0};
+use crate::quant::{bf16_to_f32, f16_to_f32, get_scale_min_k4, BlockQ4_0, BlockQ8_0, GgmlType, QK4_0, QK8_0, QK_K};
 
 pub struct CpuAvx2Backend {
     use_avx2: bool,
@@ -39,11 +39,12 @@ impl Backend for CpuAvx2Backend {
         }
     }
 
-    fn rope(&self, vec: &mut [f32], n_heads: usize, head_dim: usize, pos: usize, freq_base: f32) {
+    fn rope(&self, vec: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
+        let rot_dim = rope_dim.min(head_dim);
         for h in 0..n_heads {
             let head = &mut vec[h * head_dim..(h + 1) * head_dim];
-            for pair in 0..(head_dim / 2) {
-                let freq = freq_base.powf(-((2 * pair) as f32) / head_dim as f32);
+            for pair in 0..(rot_dim / 2) {
+                let freq = freq_base.powf(-((2 * pair) as f32) / rot_dim as f32);
                 let angle = (pos as f32) * freq;
                 let (s, c) = angle.sin_cos();
                 let x0 = head[pair * 2];
@@ -77,7 +78,8 @@ impl Backend for CpuAvx2Backend {
                 GgmlType::BF16 => dot_bf16_scalar(row, x),
                 GgmlType::Q8_0 => dot_q8_0_scalar(row, x),
                 GgmlType::Q4_0 => dot_q4_0_scalar(row, x),
-                GgmlType::Q4K => panic!("Q4_K CPU matvec not yet implemented in minimal scaffold"),
+                GgmlType::Q4K => dot_q4_k_scalar(row, x),
+                GgmlType::Q6K => dot_q6_k_scalar(row, x),
             };
         }
     }
@@ -104,12 +106,15 @@ impl Backend for CpuAvx2Backend {
         n_head: usize,
         n_head_kv: usize,
         head_dim: usize,
+        sliding_window: Option<usize>,
         out: &mut [f32],
     ) {
         let kv_dim = n_head_kv * head_dim;
         let group_size = n_head / n_head_kv;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let mut scores = vec![0.0f32; seq_len];
+        let start_t = sliding_window.map_or(0, |w| seq_len.saturating_sub(w));
+        let win_len = seq_len - start_t;
+        let mut scores = vec![0.0f32; win_len];
 
         for h in 0..n_head {
             let kv_h = h / group_size;
@@ -117,14 +122,14 @@ impl Backend for CpuAvx2Backend {
             let oh = &mut out[h * head_dim..(h + 1) * head_dim];
 
             let mut max_score = f32::NEG_INFINITY;
-            for t in 0..seq_len {
+            for (idx, t) in (start_t..seq_len).enumerate() {
                 let kh = &k_cache[t * kv_dim + kv_h * head_dim..t * kv_dim + (kv_h + 1) * head_dim];
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
                     dot += qh[d] * f16_to_f32(kh[d]);
                 }
                 let s = dot * scale;
-                scores[t] = s;
+                scores[idx] = s;
                 if s > max_score {
                     max_score = s;
                 }
@@ -139,7 +144,8 @@ impl Backend for CpuAvx2Backend {
             let inv_sum = 1.0 / sum;
 
             oh.fill(0.0);
-            for (t, &p) in scores.iter().enumerate() {
+            for (idx, &p) in scores.iter().enumerate() {
+                let t = start_t + idx;
                 let w = p * inv_sum;
                 let vh = &v_cache[t * kv_dim + kv_h * head_dim..t * kv_dim + (kv_h + 1) * head_dim];
                 for d in 0..head_dim {
@@ -231,6 +237,81 @@ fn dot_q4_0_scalar(row: &[u8], x: &[f32]) -> f32 {
             sum += q0 * xb[j] + q1 * xb[j + 16];
         }
         acc += d * sum;
+    }
+    acc
+}
+
+fn dot_q4_k_scalar(row: &[u8], x: &[f32]) -> f32 {
+    let n_blocks = x.len() / QK_K;
+    let mut acc = 0.0f32;
+    for b in 0..n_blocks {
+        let blk = &row[b * 144..(b + 1) * 144];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let min = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+
+        let mut is = 0usize;
+        for (il, q_chunk) in qs.chunks_exact(32).enumerate() {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let min1 = min * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let min2 = min * (m2 as f32);
+            let base = il * 64;
+            let mut sum1 = 0.0f32;
+            let mut sum2 = 0.0f32;
+            let mut xsum1 = 0.0f32;
+            let mut xsum2 = 0.0f32;
+            for l in 0..32 {
+                let x1 = xb[base + l];
+                let x2 = xb[base + 32 + l];
+                sum1 += ((q_chunk[l] & 0x0F) as f32) * x1;
+                sum2 += ((q_chunk[l] >> 4) as f32) * x2;
+                xsum1 += x1;
+                xsum2 += x2;
+            }
+            acc += d1 * sum1 - min1 * xsum1 + d2 * sum2 - min2 * xsum2;
+            is += 2;
+        }
+    }
+    acc
+}
+
+fn dot_q6_k_scalar(row: &[u8], x: &[f32]) -> f32 {
+    let n_blocks = x.len() / QK_K;
+    let mut acc = 0.0f32;
+    for b in 0..n_blocks {
+        let blk = &row[b * 210..(b + 1) * 210];
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let scales = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+
+        let mut block_sum = 0.0f32;
+        for half in 0..2 {
+            let ql_h = &ql[half * 64..(half + 1) * 64];
+            let qh_h = &qh[half * 32..(half + 1) * 32];
+            let sc_h = &scales[half * 8..(half + 1) * 8];
+            let xh = &xb[half * 128..(half + 1) * 128];
+
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql_h[l] & 0x0F) | ((qh_h[l] & 0x03) << 4)) as i32) - 32;
+                let q2 = (((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 0x03) << 4)) as i32) - 32;
+                let q3 = (((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) as i32) - 32;
+                let q4 = (((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) as i32) - 32;
+
+                block_sum += ((sc_h[is] as i8) as f32) * (q1 as f32) * xh[l]
+                    + ((sc_h[is + 2] as i8) as f32) * (q2 as f32) * xh[l + 32]
+                    + ((sc_h[is + 4] as i8) as f32) * (q3 as f32) * xh[l + 64]
+                    + ((sc_h[is + 6] as i8) as f32) * (q4 as f32) * xh[l + 96];
+            }
+        }
+        acc += d * block_sum;
     }
     acc
 }

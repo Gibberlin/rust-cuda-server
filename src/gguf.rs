@@ -61,6 +61,17 @@ impl MetadataValue {
             _ => None,
         }
     }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match *self {
+            Self::Bool(b) => Some(b),
+            Self::Uint8(v) => Some(v != 0),
+            Self::Int8(v) => Some(v != 0),
+            Self::Uint32(v) => Some(v != 0),
+            Self::Int32(v) => Some(v != 0),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
