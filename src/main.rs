@@ -8,7 +8,9 @@ mod server;
 mod tokenizer;
 
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process;
 
 use backend::cpu_avx2::CpuAvx2Backend;
@@ -30,11 +32,67 @@ struct CliArgs {
     sampler: SamplerConfig,
 }
 
+fn find_gguf_models() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for dir in ["models", "../models"] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false)
+                {
+                    found.push(path);
+                }
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found.sort();
+    found
+}
+
+fn select_model_interactively() -> Result<String, String> {
+    let models = find_gguf_models();
+    if models.is_empty() {
+        return Err("No .gguf models found in models\\ (or ..\\models\\). Pass -m <model.gguf> or place a .gguf file in models\\.".to_string());
+    }
+    if models.len() == 1 {
+        let chosen = models[0].to_string_lossy().into_owned();
+        eprintln!("Using model: {chosen}");
+        return Ok(chosen);
+    }
+
+    eprintln!("Available models:");
+    for (idx, path) in models.iter().enumerate() {
+        eprintln!("  [{}] {}", idx + 1, path.display());
+    }
+    loop {
+        eprint!("Select a model [1-{}] (default: 1): ", models.len());
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Err("aborted".to_string());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(models[0].to_string_lossy().into_owned());
+        }
+        if let Ok(n) = trimmed.parse::<usize>() {
+            if (1..=models.len()).contains(&n) {
+                return Ok(models[n - 1].to_string_lossy().into_owned());
+            }
+        }
+        eprintln!("Invalid selection.");
+    }
+}
+
 fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = env::args().collect();
-    if args.len() <= 1 || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         return Err(
-            "Usage: llama-rs-cuda -m <model.gguf> [-p <prompt>] [-i|--interactive] [--serve <port>] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
+            "Usage: llama-rs-cuda [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
                 .to_string(),
         );
     }
@@ -45,7 +103,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut serve_port = None;
     let mut max_tokens = 256usize;
     let mut n_ctx = None;
-    let mut n_gpu_layers = 0usize;
+    let mut n_gpu_layers = if is_cuda_compiled() { 20 } else { 0 };
     let mut sampler = SamplerConfig::default();
 
     let mut i = 1;
@@ -109,7 +167,10 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
-    let model_path = model_path.ok_or_else(|| "missing required -m <model.gguf>".to_string())?;
+    let model_path = match model_path {
+        Some(p) => p,
+        None => select_model_interactively()?,
+    };
     let interactive = interactive || (prompt.is_none() && serve_port.is_none());
     Ok(CliArgs {
         model_path,
