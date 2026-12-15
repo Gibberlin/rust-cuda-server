@@ -39,18 +39,33 @@ impl Backend for CpuAvx2Backend {
         }
     }
 
-    fn rope(&self, vec: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
+    fn rope(
+        &self,
+        vec: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+        neox: bool,
+    ) {
         let rot_dim = rope_dim.min(head_dim);
+        let half = rot_dim / 2;
         for h in 0..n_heads {
             let head = &mut vec[h * head_dim..(h + 1) * head_dim];
-            for pair in 0..(rot_dim / 2) {
+            for pair in 0..half {
                 let freq = freq_base.powf(-((2 * pair) as f32) / rot_dim as f32);
                 let angle = (pos as f32) * freq;
                 let (s, c) = angle.sin_cos();
-                let x0 = head[pair * 2];
-                let x1 = head[pair * 2 + 1];
-                head[pair * 2] = x0 * c - x1 * s;
-                head[pair * 2 + 1] = x0 * s + x1 * c;
+                let (i0, i1) = if neox {
+                    (pair, pair + half)
+                } else {
+                    (pair * 2, pair * 2 + 1)
+                };
+                let x0 = head[i0];
+                let x1 = head[i1];
+                head[i0] = x0 * c - x1 * s;
+                head[i1] = x0 * s + x1 * c;
             }
         }
     }
@@ -59,29 +74,31 @@ impl Backend for CpuAvx2Backend {
         assert_eq!(w.cols, x.len());
         assert_eq!(w.rows, y.len());
         let row_bytes = w.ty.row_bytes(w.cols);
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
 
-        for (r, out) in y.iter_mut().enumerate() {
-            let row = &w.data[r * row_bytes..(r + 1) * row_bytes];
-            *out = match w.ty {
-                GgmlType::F32 => {
-                    #[cfg(target_arch = "x86_64")]
-                    if self.use_avx2 {
-                        let f32_row = unsafe { std::slice::from_raw_parts(row.as_ptr() as *const f32, w.cols) };
-                        unsafe { dot_f32_avx2(f32_row, x) }
-                    } else {
-                        dot_f32_scalar(row, x)
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    dot_f32_scalar(row, x)
-                }
-                GgmlType::F16 => dot_f16_scalar(row, x),
-                GgmlType::BF16 => dot_bf16_scalar(row, x),
-                GgmlType::Q8_0 => dot_q8_0_scalar(row, x),
-                GgmlType::Q4_0 => dot_q4_0_scalar(row, x),
-                GgmlType::Q4K => dot_q4_k_scalar(row, x),
-                GgmlType::Q6K => dot_q6_k_scalar(row, x),
-            };
+        if n_threads <= 1 || w.rows < 256 {
+            matvec_chunk(w.data, w.ty, w.cols, row_bytes, x, y, self.use_avx2);
+            return;
         }
+
+        let chunk_rows = (w.rows + n_threads - 1) / n_threads;
+        std::thread::scope(|s| {
+            for (tid, y_chunk) in y.chunks_mut(chunk_rows).enumerate() {
+                let start_row = tid * chunk_rows;
+                let data_start = start_row * row_bytes;
+                let data_end = data_start + y_chunk.len() * row_bytes;
+                let w_slice = &w.data[data_start..data_end];
+                let ty = w.ty;
+                let cols = w.cols;
+                let use_avx2 = self.use_avx2;
+                s.spawn(move || {
+                    matvec_chunk(w_slice, ty, cols, row_bytes, x, y_chunk, use_avx2);
+                });
+            }
+        });
     }
 
     fn silu_mul_inplace(&self, gate: &mut [f32], up: &[f32]) {
@@ -153,6 +170,39 @@ impl Backend for CpuAvx2Backend {
                 }
             }
         }
+    }
+}
+
+fn matvec_chunk(
+    data: &[u8],
+    ty: GgmlType,
+    cols: usize,
+    row_bytes: usize,
+    x: &[f32],
+    y: &mut [f32],
+    use_avx2: bool,
+) {
+    for (r, out) in y.iter_mut().enumerate() {
+        let row = &data[r * row_bytes..(r + 1) * row_bytes];
+        *out = match ty {
+            GgmlType::F32 => {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    let f32_row = unsafe { std::slice::from_raw_parts(row.as_ptr() as *const f32, cols) };
+                    unsafe { dot_f32_avx2(f32_row, x) }
+                } else {
+                    dot_f32_scalar(row, x)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                dot_f32_scalar(row, x)
+            }
+            GgmlType::F16 => dot_f16_scalar(row, x),
+            GgmlType::BF16 => dot_bf16_scalar(row, x),
+            GgmlType::Q8_0 => dot_q8_0_scalar(row, x),
+            GgmlType::Q4_0 => dot_q4_0_scalar(row, x),
+            GgmlType::Q4K => dot_q4_k_scalar(row, x),
+            GgmlType::Q6K => dot_q6_k_scalar(row, x),
+        };
     }
 }
 

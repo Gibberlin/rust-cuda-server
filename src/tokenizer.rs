@@ -80,7 +80,7 @@ impl Tokenizer {
 
         // SentencePiece prepends space-marker '▁' and replaces spaces.
         let normalized = if self.is_bpe {
-            text.to_string()
+            encode_gpt2_bytes(text)
         } else {
             format!("▁{}", text.replace(' ', "▁"))
         };
@@ -145,9 +145,61 @@ impl Tokenizer {
             }
         }
         if self.is_bpe {
-            piece.replace('Ġ', " ").replace('Ċ', "\n")
+            decode_gpt2_bytes(piece)
         } else {
             piece.replace('▁', " ")
         }
     }
+}
+
+fn gpt2_byte_to_char(b: u8) -> char {
+    match b {
+        b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => b as char,
+        _ => {
+            let mut offset = 0u32;
+            for x in 0..b {
+                if !matches!(x, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                    offset += 1;
+                }
+            }
+            char::from_u32(256 + offset).unwrap_or('?')
+        }
+    }
+}
+
+fn gpt2_char_to_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    if code <= 0xFF && matches!(code as u8, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+        return Some(code as u8);
+    }
+    if (256..324).contains(&code) {
+        let target = code - 256;
+        let mut offset = 0u32;
+        for b in 0u8..=255 {
+            if !matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                if offset == target {
+                    return Some(b);
+                }
+                offset += 1;
+            }
+        }
+    }
+    None
+}
+
+fn encode_gpt2_bytes(text: &str) -> String {
+    text.as_bytes().iter().map(|&b| gpt2_byte_to_char(b)).collect()
+}
+
+fn decode_gpt2_bytes(piece: &str) -> String {
+    let mut bytes = Vec::with_capacity(piece.len());
+    for ch in piece.chars() {
+        if let Some(b) = gpt2_char_to_byte(ch) {
+            bytes.push(b);
+        } else {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }

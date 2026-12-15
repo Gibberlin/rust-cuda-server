@@ -265,8 +265,9 @@ impl<'a> Transformer<'a> {
                 add_bias(bv, &mut v);
             }
 
-            backend.rope(&mut q, self.cfg.n_head, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base);
-            backend.rope(&mut k, self.cfg.n_head_kv, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base);
+            let neox = self.cfg.arch != "llama";
+            backend.rope(&mut q, self.cfg.n_head, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base, neox);
+            backend.rope(&mut k, self.cfg.n_head_kv, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base, neox);
 
             let kv_offset = pos * kv_dim;
             for j in 0..kv_dim {

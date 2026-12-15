@@ -6,7 +6,16 @@ use crate::model::TensorView;
 pub trait Backend {
     fn name(&self) -> &'static str;
     fn rmsnorm(&self, x: &[f32], w: &[f32], eps: f32, out: &mut [f32]);
-    fn rope(&self, vec: &mut [f32], n_heads: usize, head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32);
+    fn rope(
+        &self,
+        vec: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+        neox: bool,
+    );
     fn matvec(&self, w: &TensorView<'_>, x: &[f32], y: &mut [f32]);
     fn silu_mul_inplace(&self, gate: &mut [f32], up: &[f32]);
     fn add_inplace(&self, dst: &mut [f32], src: &[f32]);
