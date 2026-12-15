@@ -5,6 +5,7 @@
 
 #define QK4_0 32
 #define QK8_0 32
+#define QK_K 256
 
 struct block_q4_0 {
     __half d;
@@ -142,6 +143,144 @@ __global__ void k_matvec_f16_f32(const __half * W, const float * x, float * y, i
     if (lane == 0) y[row] = acc;
 }
 
+// 5b. FP32 Matrix-Vector Multiply (1 warp per output row)
+__global__ void k_matvec_f32_f32(const float * W, const float * x, float * y, int rows, int cols) {
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    int lane = threadIdx.x & 31;
+    const float * row_ptr = W + (size_t)row * cols;
+
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        acc += row_ptr[c] * x[c];
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// 5c. BF16 Matrix-Vector Multiply (1 warp per output row)
+__global__ void k_matvec_bf16_f32(const uint16_t * W, const float * x, float * y, int rows, int cols) {
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    int lane = threadIdx.x & 31;
+    const uint16_t * row_ptr = W + (size_t)row * cols;
+
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        uint32_t bits = ((uint32_t)row_ptr[c]) << 16;
+        acc += __uint_as_float(bits) * x[c];
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+__device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t * q, uint8_t & sc, uint8_t & m) {
+    if (j < 4) {
+        sc = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        sc = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// 5d. Q4_K Matrix-Vector Multiply (1 warp per output row)
+__global__ void k_matvec_q4_k_f32(const uint8_t * W, const float * x, float * y, int rows, int cols) {
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    int lane = threadIdx.x & 31;
+    int n_blocks = cols / QK_K;
+    const uint8_t * row_ptr = W + (size_t)row * n_blocks * 144;
+
+    float acc = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+        const uint8_t * blk = row_ptr + (size_t)b * 144;
+        uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+        uint16_t min_bits = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+        float d = __half2float(__ushort_as_half(d_bits));
+        float min_v = __half2float(__ushort_as_half(min_bits));
+        const uint8_t * scales = blk + 4;
+        const uint8_t * qs = blk + 16;
+        const float * xb = x + b * QK_K;
+
+        int is = 0;
+        for (int il = 0; il < 4; ++il) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4_dev(is, scales, sc1, m1);
+            get_scale_min_k4_dev(is + 1, scales, sc2, m2);
+            float d1 = d * (float)sc1;
+            float min1 = min_v * (float)m1;
+            float d2 = d * (float)sc2;
+            float min2 = min_v * (float)m2;
+            const uint8_t * q_chunk = qs + il * 32;
+            int base = il * 64;
+            float sum1 = 0.0f, sum2 = 0.0f, xsum1 = 0.0f, xsum2 = 0.0f;
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                float x1 = xb[base + l];
+                float x2 = xb[base + 32 + l];
+                sum1 += (float)(q_chunk[l] & 0x0F) * x1;
+                sum2 += (float)(q_chunk[l] >> 4) * x2;
+                xsum1 += x1;
+                xsum2 += x2;
+            }
+            acc += d1 * sum1 - min1 * xsum1 + d2 * sum2 - min2 * xsum2;
+            is += 2;
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// 5e. Q6_K Matrix-Vector Multiply (1 warp per output row)
+__global__ void k_matvec_q6_k_f32(const uint8_t * W, const float * x, float * y, int rows, int cols) {
+    int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+
+    int lane = threadIdx.x & 31;
+    int n_blocks = cols / QK_K;
+    const uint8_t * row_ptr = W + (size_t)row * n_blocks * 210;
+
+    float acc = 0.0f;
+    for (int b = lane; b < n_blocks; b += 32) {
+        const uint8_t * blk = row_ptr + (size_t)b * 210;
+        const uint8_t * ql = blk;
+        const uint8_t * qh = blk + 128;
+        const int8_t * scales = (const int8_t *)(blk + 192);
+        uint16_t d_bits = (uint16_t)blk[208] | ((uint16_t)blk[209] << 8);
+        float d = __half2float(__ushort_as_half(d_bits));
+        const float * xb = x + b * QK_K;
+
+        float block_sum = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t * ql_h = ql + half * 64;
+            const uint8_t * qh_h = qh + half * 32;
+            const int8_t * sc_h = scales + half * 8;
+            const float * xh = xb + half * 128;
+
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) {
+                int is = l / 16;
+                int q1 = (int)((ql_h[l] & 0x0F) | ((qh_h[l] & 0x03) << 4)) - 32;
+                int q2 = (int)((ql_h[l + 32] & 0x0F) | (((qh_h[l] >> 2) & 0x03) << 4)) - 32;
+                int q3 = (int)((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) - 32;
+                int q4 = (int)((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) - 32;
+
+                block_sum += (float)sc_h[is] * (float)q1 * xh[l]
+                    + (float)sc_h[is + 2] * (float)q2 * xh[l + 32]
+                    + (float)sc_h[is + 4] * (float)q3 * xh[l + 64]
+                    + (float)sc_h[is + 6] * (float)q4 * xh[l + 96];
+            }
+        }
+        acc += d * block_sum;
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
 // 6. SwiGLU: gate[i] = silu(gate[i]) * up[i]
 __global__ void k_silu_mul_f32(float * gate, const float * up, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -257,6 +396,52 @@ void cuda_matvec_f16_f32(const void * W, const float * x, float * y, int rows, i
     int warps_per_block = 8;
     int blocks = (rows + warps_per_block - 1) / warps_per_block;
     k_matvec_f16_f32<<<blocks, warps_per_block * 32, 0, stream>>>((const __half *)W, x, y, rows, cols);
+}
+
+void cuda_matvec_f32_f32(const void * W, const float * x, float * y, int rows, int cols, cudaStream_t stream) {
+    int warps_per_block = 8;
+    int blocks = (rows + warps_per_block - 1) / warps_per_block;
+    k_matvec_f32_f32<<<blocks, warps_per_block * 32, 0, stream>>>((const float *)W, x, y, rows, cols);
+}
+
+void cuda_matvec_bf16_f32(const void * W, const float * x, float * y, int rows, int cols, cudaStream_t stream) {
+    int warps_per_block = 8;
+    int blocks = (rows + warps_per_block - 1) / warps_per_block;
+    k_matvec_bf16_f32<<<blocks, warps_per_block * 32, 0, stream>>>((const uint16_t *)W, x, y, rows, cols);
+}
+
+void cuda_matvec_q4_k_f32(const void * W, const float * x, float * y, int rows, int cols, cudaStream_t stream) {
+    int warps_per_block = 8;
+    int blocks = (rows + warps_per_block - 1) / warps_per_block;
+    k_matvec_q4_k_f32<<<blocks, warps_per_block * 32, 0, stream>>>((const uint8_t *)W, x, y, rows, cols);
+}
+
+void cuda_matvec_q6_k_f32(const void * W, const float * x, float * y, int rows, int cols, cudaStream_t stream) {
+    int warps_per_block = 8;
+    int blocks = (rows + warps_per_block - 1) / warps_per_block;
+    k_matvec_q6_k_f32<<<blocks, warps_per_block * 32, 0, stream>>>((const uint8_t *)W, x, y, rows, cols);
+}
+
+void * cuda_alloc_and_copy(const void * host_ptr, size_t bytes) {
+    void * dev = nullptr;
+    if (cudaMalloc(&dev, bytes) != cudaSuccess) return nullptr;
+    if (host_ptr != nullptr && cudaMemcpy(dev, host_ptr, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(dev);
+        return nullptr;
+    }
+    return dev;
+}
+
+void cuda_free_ptr(void * dev_ptr) {
+    if (dev_ptr != nullptr) cudaFree(dev_ptr);
+}
+
+int cuda_copy_h2d(void * dst, const void * src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
+}
+
+int cuda_copy_d2h(void * dst, const void * src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
 
 void cuda_silu_mul_f32(float * gate, const float * up, int n, cudaStream_t stream) {

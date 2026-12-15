@@ -342,16 +342,22 @@ fn main() {
     });
 
     let backend = CpuAvx2Backend::new();
+    let backend_label = if model.gpu_layers_loaded > 0 {
+        format!("cuda+{}", backend.name())
+    } else {
+        backend.name().to_string()
+    };
     eprintln!(
-        "loaded arch={} layers={} embd={} head={}/{} vocab={} ctx={} backend={} cuda_compiled={}",
+        "loaded arch={} layers={} gpu_layers={} embd={} head={}/{} vocab={} ctx={} backend={} cuda_compiled={}",
         model.cfg.arch,
         model.cfg.n_layers,
+        model.gpu_layers_loaded,
         model.cfg.n_embd,
         model.cfg.n_head,
         model.cfg.n_head_kv,
         model.cfg.n_vocab,
         model.cfg.n_ctx,
-        backend.name(),
+        backend_label,
         is_cuda_compiled(),
     );
 
