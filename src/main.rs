@@ -88,6 +88,54 @@ fn select_model_interactively() -> Result<String, String> {
     }
 }
 
+#[derive(Default)]
+struct SavedConfig {
+    model_path: Option<String>,
+    serve_port: Option<u16>,
+    max_tokens: Option<usize>,
+    n_ctx: Option<usize>,
+    n_gpu_layers: Option<usize>,
+    temp: Option<f32>,
+}
+
+fn load_saved_config() -> SavedConfig {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("config.json"));
+        }
+    }
+    candidates.push(PathBuf::from("config.json"));
+
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = server::parse_json(&raw) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let mode = obj.get("mode").and_then(server::JsonValue::as_str).unwrap_or("interactive");
+        let port = obj.get("port").and_then(server::JsonValue::as_f64).map(|p| p as u16);
+        let serve_port = if mode.eq_ignore_ascii_case("server") {
+            Some(port.unwrap_or(8080))
+        } else {
+            None
+        };
+        return SavedConfig {
+            model_path: obj.get("model_path").and_then(server::JsonValue::as_str).map(str::to_string),
+            serve_port,
+            max_tokens: obj.get("max_tokens").and_then(server::JsonValue::as_f64).map(|v| (v.max(1.0)) as usize),
+            n_ctx: obj.get("n_ctx").and_then(server::JsonValue::as_f64).filter(|&v| v > 0.0).map(|v| v as usize),
+            n_gpu_layers: obj.get("n_gpu_layers").and_then(server::JsonValue::as_f64).map(|v| (v.max(0.0)) as usize),
+            temp: obj.get("temp").and_then(server::JsonValue::as_f64).map(|v| v as f32),
+        };
+    }
+    SavedConfig::default()
+}
+
 fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -97,14 +145,18 @@ fn parse_args() -> Result<CliArgs, String> {
         );
     }
 
-    let mut model_path = None;
+    let saved = load_saved_config();
+    let mut model_path = saved.model_path;
     let mut prompt = None;
     let mut interactive = false;
-    let mut serve_port = None;
-    let mut max_tokens = 256usize;
-    let mut n_ctx = None;
-    let mut n_gpu_layers = if is_cuda_compiled() { 20 } else { 0 };
+    let mut serve_port = saved.serve_port;
+    let mut max_tokens = saved.max_tokens.unwrap_or(256);
+    let mut n_ctx = saved.n_ctx;
+    let mut n_gpu_layers = saved.n_gpu_layers.unwrap_or_else(|| if is_cuda_compiled() { 20 } else { 0 });
     let mut sampler = SamplerConfig::default();
+    if let Some(t) = saved.temp {
+        sampler.temp = t;
+    }
 
     let mut i = 1;
     while i < args.len() {

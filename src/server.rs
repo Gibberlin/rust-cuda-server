@@ -343,7 +343,7 @@ fn json_escape(s: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
@@ -353,31 +353,31 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    fn as_f64(&self) -> Option<f64> {
+    pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Number(n) => Some(*n),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
-    fn as_array(&self) -> Option<&[JsonValue]> {
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             Self::Array(a) => Some(a.as_slice()),
             _ => None,
         }
     }
-    fn as_object(&self) -> Option<JsonObjectRef<'_>> {
+    pub(crate) fn as_object(&self) -> Option<JsonObjectRef<'_>> {
         match self {
             Self::Object(entries) => Some(JsonObjectRef(entries)),
             _ => None,
@@ -385,15 +385,16 @@ impl JsonValue {
     }
 }
 
-struct JsonObjectRef<'a>(&'a [(String, JsonValue)]);
+pub(crate) struct JsonObjectRef<'a>(&'a [(String, JsonValue)]);
 
 impl<'a> JsonObjectRef<'a> {
-    fn get(&self, key: &str) -> Option<&'a JsonValue> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a JsonValue> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 }
 
-fn parse_json(input: &str) -> Result<JsonValue, String> {
+pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let input = input.trim_start_matches('\u{feff}');
     let bytes = input.as_bytes();
     let mut pos = 0;
     let val = parse_value(bytes, &mut pos)?;

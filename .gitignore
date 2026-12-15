@@ -3,6 +3,8 @@
 **/*.rs.bk
 *.pdb
 *.exe
+release/config.json
+release/*.log
 
 # Model weights (keep models/README.md tracked)
 *.gguf
