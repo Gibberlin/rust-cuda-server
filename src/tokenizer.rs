@@ -249,38 +249,28 @@ impl Tokenizer {
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
+        if self.is_bpe {
+            for chunk in bpe_pretokenize(text) {
+                self.encode_bpe_chunk(&chunk, out);
+            }
+            return;
+        }
 
         // SentencePiece prepends space-marker '▁' and replaces spaces.
-        let normalized = if self.is_bpe {
-            encode_gpt2_bytes(text)
-        } else {
-            format!("▁{}", text.replace(' ', "▁"))
-        };
-
-        let mut symbols: Vec<String> = normalized
-            .chars()
-            .map(|c| c.to_string())
-            .collect();
+        let normalized = format!("▁{}", text.replace(' ', "▁"));
+        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
 
         loop {
             let mut best_rank: Option<(usize, usize)> = None;
             let mut best_score = f32::NEG_INFINITY;
 
             for i in 0..symbols.len().saturating_sub(1) {
-                if self.is_bpe {
-                    if let Some(&rank) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
-                        if best_rank.map_or(true, |(_, r)| rank < r) {
-                            best_rank = Some((i, rank));
-                        }
-                    }
-                } else {
-                    let merged = format!("{}{}", symbols[i], symbols[i + 1]);
-                    if let Some(&id) = self.token_to_id.get(&merged) {
-                        let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
-                        if score > best_score {
-                            best_score = score;
-                            best_rank = Some((i, 0));
-                        }
+                let merged = format!("{}{}", symbols[i], symbols[i + 1]);
+                if let Some(&id) = self.token_to_id.get(&merged) {
+                    let score = self.scores.get(id as usize).copied().unwrap_or(0.0);
+                    if score > best_score {
+                        best_score = score;
+                        best_rank = Some((i, 0));
                     }
                 }
             }
@@ -291,11 +281,36 @@ impl Tokenizer {
             symbols.remove(idx + 1);
         }
 
+        self.push_symbols(&symbols, out);
+    }
+
+    fn encode_bpe_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
+        let normalized = encode_gpt2_bytes(chunk);
+        let mut symbols: Vec<String> = normalized.chars().map(|c| c.to_string()).collect();
+
+        loop {
+            let mut best_rank: Option<(usize, usize)> = None;
+            for i in 0..symbols.len().saturating_sub(1) {
+                if let Some(&rank) = self.merges.get(&(symbols[i].clone(), symbols[i + 1].clone())) {
+                    if best_rank.map_or(true, |(_, r)| rank < r) {
+                        best_rank = Some((i, rank));
+                    }
+                }
+            }
+            let Some((idx, _)) = best_rank else { break };
+            let merged = format!("{}{}", symbols[idx], symbols[idx + 1]);
+            symbols[idx] = merged;
+            symbols.remove(idx + 1);
+        }
+
+        self.push_symbols(&symbols, out);
+    }
+
+    fn push_symbols(&self, symbols: &[String], out: &mut Vec<u32>) {
         for sym in symbols {
-            if let Some(&id) = self.token_to_id.get(&sym) {
+            if let Some(&id) = self.token_to_id.get(sym) {
                 out.push(id);
             } else {
-                // Byte-fallback <0xXX> for unknown UTF-8 sequences.
                 for b in sym.as_bytes() {
                     let hex = format!("<0x{b:02X}>");
                     if let Some(&id) = self.token_to_id.get(&hex) {
@@ -360,6 +375,47 @@ fn gpt2_char_to_byte(c: char) -> Option<u8> {
 
 fn encode_gpt2_bytes(text: &str) -> String {
     text.as_bytes().iter().map(|&b| gpt2_byte_to_char(b)).collect()
+}
+
+fn bpe_pretokenize(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut chunks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let mut chunk = String::new();
+        if chars[i] == ' ' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+            chunk.push(' ');
+            i += 1;
+        }
+        if chars[i].is_alphabetic() {
+            while i < chars.len() && chars[i].is_alphabetic() {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+        } else if chars[i].is_numeric() {
+            while i < chars.len() && chars[i].is_numeric() {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+        } else if chars[i] == '\r' || chars[i] == '\n' {
+            while i < chars.len() && (chars[i] == '\r' || chars[i] == '\n') {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+        } else if chars[i].is_whitespace() {
+            while i < chars.len() && chars[i].is_whitespace() && chars[i] != '\r' && chars[i] != '\n' {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+        } else {
+            while i < chars.len() && !chars[i].is_alphabetic() && !chars[i].is_numeric() && !chars[i].is_whitespace() {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+        }
+        chunks.push(chunk);
+    }
+    chunks
 }
 
 fn decode_gpt2_bytes(piece: &str) -> String {
