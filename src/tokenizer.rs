@@ -2,13 +2,24 @@ use std::collections::HashMap;
 
 use crate::gguf::{GgufError, GgufFile};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTemplate {
+    Raw,
+    Spark,
+    ChatMl,
+    Llama3,
+}
+
 pub struct Tokenizer {
     vocab: Vec<String>,
     token_to_id: HashMap<String, u32>,
     scores: Vec<f32>,
     merges: HashMap<(String, String), usize>,
+    special_tokens: Vec<(String, u32)>,
     pub bos_id: Option<u32>,
     pub eos_id: Option<u32>,
+    pub add_bos_default: bool,
+    pub chat_template: ChatTemplate,
     is_bpe: bool,
 }
 
@@ -55,21 +66,147 @@ impl Tokenizer {
 
         let bos_id = gguf.metadata.get("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u32());
         let eos_id = gguf.metadata.get("tokenizer.ggml.eos_token_id").and_then(|v| v.as_u32());
+        let add_bos_default = gguf
+            .metadata
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let token_types = gguf
+            .metadata
+            .get("tokenizer.ggml.token_type")
+            .and_then(|v| v.as_array());
+        let mut special_tokens = Vec::new();
+        for (i, tok) in vocab.iter().enumerate() {
+            let is_ctrl = token_types
+                .and_then(|arr| arr.get(i))
+                .and_then(|v| v.as_u32())
+                .map_or(false, |t| t == 3 || t == 4);
+            let looks_special = (tok.starts_with("<|") && tok.ends_with("|>"))
+                || (tok.starts_with("<｜") && tok.ends_with("｜>"))
+                || tok == "<think>"
+                || tok == "</think>";
+            if (is_ctrl || looks_special) && !tok.is_empty() {
+                special_tokens.push((tok.clone(), i as u32));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let tmpl_str = gguf
+            .metadata
+            .get("tokenizer.chat_template")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let chat_template = if tmpl_str.contains("<|User|>") && tmpl_str.contains("<|Bot|>") {
+            ChatTemplate::Spark
+        } else if tmpl_str.contains("<|im_start|>") {
+            ChatTemplate::ChatMl
+        } else if tmpl_str.contains("<|start_header_id|>") {
+            ChatTemplate::Llama3
+        } else {
+            ChatTemplate::Raw
+        };
 
         Ok(Self {
             vocab,
             token_to_id,
             scores,
             merges,
+            special_tokens,
             bos_id,
             eos_id,
+            add_bos_default,
+            chat_template,
             is_bpe,
         })
     }
 
+    pub fn format_chat_turn(&self, user_msg: &str, is_first_turn: bool) -> String {
+        match self.chat_template {
+            ChatTemplate::Spark => {
+                if is_first_turn {
+                    format!(
+                        "<｜start▁of▁sentence｜><|System|>\nyou are a helpful assistant.<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>{user_msg}<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|></think>"
+                    )
+                } else {
+                    format!(
+                        "<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|User|>{user_msg}<｜end▁of▁sentence｜><｜start▁of▁sentence｜><|Bot|></think>"
+                    )
+                }
+            }
+            ChatTemplate::ChatMl => {
+                format!("<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n")
+            }
+            ChatTemplate::Llama3 => {
+                format!("<|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+            }
+            ChatTemplate::Raw => user_msg.to_string(),
+        }
+    }
+
+    pub fn format_chat_messages(&self, msgs: &[(&str, &str)]) -> String {
+        match self.chat_template {
+            ChatTemplate::Spark => {
+                let mut sys = "you are a helpful assistant.";
+                if let Some(&(role, content)) = msgs.first() {
+                    if role == "system" && !content.is_empty() {
+                        sys = content;
+                    }
+                }
+                let mut out = format!("<｜start▁of▁sentence｜><|System|>\n{sys}<｜end▁of▁sentence｜>");
+                for (idx, &(role, content)) in msgs.iter().enumerate() {
+                    match role {
+                        "system" if idx == 0 => {}
+                        "system" => {
+                            out.push_str(&format!("<｜start▁of▁sentence｜><|System|>\n{content}<｜end▁of▁sentence｜>"));
+                        }
+                        "assistant" => {
+                            out.push_str(&format!("<｜start▁of▁sentence｜><|Bot|></think>{content}<｜end▁of▁sentence｜>"));
+                        }
+                        _ => {
+                            out.push_str(&format!("<｜start▁of▁sentence｜><|User|>{content}<｜end▁of▁sentence｜>"));
+                        }
+                    }
+                }
+                out.push_str("<｜start▁of▁sentence｜><|Bot|></think>");
+                out
+            }
+            ChatTemplate::ChatMl => {
+                let mut out = String::new();
+                for &(role, content) in msgs {
+                    out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                }
+                out.push_str("<|im_start|>assistant\n");
+                out
+            }
+            ChatTemplate::Llama3 => {
+                let mut out = String::new();
+                for &(role, content) in msgs {
+                    out.push_str(&format!("<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"));
+                }
+                out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                out
+            }
+            ChatTemplate::Raw => {
+                if msgs.len() == 1 {
+                    return msgs[0].1.to_string();
+                }
+                let mut out = String::new();
+                for &(role, content) in msgs {
+                    out.push_str(role);
+                    out.push_str(": ");
+                    out.push_str(content);
+                    out.push('\n');
+                }
+                out.push_str("assistant:");
+                out
+            }
+        }
+    }
+
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        if add_bos {
+        if add_bos && self.add_bos_default {
             if let Some(bos) = self.bos_id {
                 out.push(bos);
             }
@@ -77,6 +214,41 @@ impl Tokenizer {
         if text.is_empty() {
             return out;
         }
+
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut earliest: Option<(usize, usize, u32)> = None;
+            for (tok, id) in &self.special_tokens {
+                if let Some(pos) = rest.find(tok.as_str()) {
+                    let better = match earliest {
+                        None => true,
+                        Some((best_pos, best_len, _)) => {
+                            pos < best_pos || (pos == best_pos && tok.len() > best_len)
+                        }
+                    };
+                    if better {
+                        earliest = Some((pos, tok.len(), *id));
+                    }
+                }
+            }
+            match earliest {
+                Some((pos, len, id)) => {
+                    if pos > 0 {
+                        self.encode_plain(&rest[..pos], &mut out);
+                    }
+                    out.push(id);
+                    rest = &rest[pos + len..];
+                }
+                None => {
+                    self.encode_plain(rest, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
 
         // SentencePiece prepends space-marker '▁' and replaces spaces.
         let normalized = if self.is_bpe {
@@ -132,7 +304,6 @@ impl Tokenizer {
                 }
             }
         }
-        out
     }
 
     pub fn decode_token(&self, id: u32) -> String {

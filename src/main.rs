@@ -283,7 +283,8 @@ fn generate_turn(
     max_tokens: usize,
     pos: &mut usize,
 ) {
-    let tokens = tokenizer.encode(prompt, *pos == 0);
+    let formatted = tokenizer.format_chat_turn(prompt, *pos == 0);
+    let tokens = tokenizer.encode(&formatted, *pos == 0);
     if tokens.is_empty() {
         return;
     }

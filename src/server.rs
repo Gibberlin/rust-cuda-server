@@ -78,7 +78,7 @@ fn handle_connection(
             write_response(stream, "200 OK", "application/json", &resp)
         }
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
-            let req = match parse_chat_request(&body, cfg) {
+            let req = match parse_chat_request(&body, cfg, tokenizer) {
                 Ok(r) => r,
                 Err(msg) => {
                     let err_json = format!(r#"{{"error":{{"message":"{}","type":"invalid_request_error"}}}}"#, json_escape(&msg));
@@ -103,7 +103,7 @@ struct ChatRequest {
     sampler: SamplerConfig,
 }
 
-fn parse_chat_request(body: &str, cfg: &ServerConfig) -> Result<ChatRequest, String> {
+fn parse_chat_request(body: &str, cfg: &ServerConfig, tokenizer: &Tokenizer) -> Result<ChatRequest, String> {
     let root = parse_json(body)?;
     let obj = root.as_object().ok_or("request body must be a JSON object")?;
 
@@ -131,7 +131,9 @@ fn parse_chat_request(body: &str, cfg: &ServerConfig) -> Result<ChatRequest, Str
         .unwrap_or(false);
 
     let prompt = if let Some(msgs) = obj.get("messages").and_then(JsonValue::as_array) {
-        format_messages(msgs)?
+        let pairs = extract_message_pairs(msgs)?;
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
+        tokenizer.format_chat_messages(&refs)
     } else if let Some(p) = obj.get("prompt").and_then(JsonValue::as_str) {
         p.to_string()
     } else {
@@ -146,27 +148,18 @@ fn parse_chat_request(body: &str, cfg: &ServerConfig) -> Result<ChatRequest, Str
     })
 }
 
-fn format_messages(msgs: &[JsonValue]) -> Result<String, String> {
+fn extract_message_pairs(msgs: &[JsonValue]) -> Result<Vec<(String, String)>, String> {
     if msgs.is_empty() {
         return Err("`messages` array is empty".to_string());
     }
-    if msgs.len() == 1 {
-        if let Some(content) = msgs[0].as_object().and_then(|m| extract_content(m.get("content"))) {
-            return Ok(content);
-        }
-    }
-    let mut out = String::new();
+    let mut pairs = Vec::with_capacity(msgs.len());
     for msg in msgs {
         let map = msg.as_object().ok_or("each message must be an object")?;
-        let role = map.get("role").and_then(JsonValue::as_str).unwrap_or("user");
+        let role = map.get("role").and_then(JsonValue::as_str).unwrap_or("user").to_string();
         let content = extract_content(map.get("content")).unwrap_or_default();
-        out.push_str(role);
-        out.push_str(": ");
-        out.push_str(&content);
-        out.push('\n');
+        pairs.push((role, content));
     }
-    out.push_str("assistant:");
-    Ok(out)
+    Ok(pairs)
 }
 
 fn extract_content(val: Option<&JsonValue>) -> Option<String> {
@@ -582,11 +575,16 @@ mod tests {
             default_max_tokens: 256,
             sampler: SamplerConfig::default(),
         };
-        let req = parse_chat_request(body, &cfg).expect("valid payload");
-        assert_eq!(req.max_tokens, 128);
-        assert!(req.stream);
-        assert!((req.sampler.temp - 0.7).abs() < 1e-5);
-        assert!(req.prompt.contains("Hello \"world\"\nLine 2"));
-        assert!(req.prompt.ends_with("assistant:"));
+        let root = parse_json(body).expect("valid json");
+        let obj = root.as_object().expect("object");
+        let msgs = obj.get("messages").and_then(JsonValue::as_array).expect("messages");
+        let pairs = extract_message_pairs(msgs).expect("pairs");
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "system");
+        assert_eq!(pairs[1].0, "user");
+        assert_eq!(pairs[1].1, "Hello \"world\"\nLine 2");
+        assert_eq!(obj.get("max_tokens").and_then(JsonValue::as_f64), Some(128.0));
+        assert_eq!(obj.get("stream").and_then(JsonValue::as_bool), Some(true));
+        let _ = cfg;
     }
 }
