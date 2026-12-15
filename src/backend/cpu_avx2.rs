@@ -108,6 +108,15 @@ impl Backend for CpuAvx2Backend {
         }
     }
 
+    fn gelu_mul_inplace(&self, gate: &mut [f32], up: &[f32]) {
+        const SQRT_2_OVER_PI: f32 = 0.7978845608;
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            let x = *g;
+            let gelu = 0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044715 * x * x * x)).tanh());
+            *g = gelu * u;
+        }
+    }
+
     fn add_inplace(&self, dst: &mut [f32], src: &[f32]) {
         for (d, &s) in dst.iter_mut().zip(src.iter()) {
             *d += s;

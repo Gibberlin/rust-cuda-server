@@ -18,6 +18,7 @@ pub trait Backend {
     );
     fn matvec(&self, w: &TensorView<'_>, x: &[f32], y: &mut [f32]);
     fn silu_mul_inplace(&self, gate: &mut [f32], up: &[f32]);
+    fn gelu_mul_inplace(&self, gate: &mut [f32], up: &[f32]);
     fn add_inplace(&self, dst: &mut [f32], src: &[f32]);
     #[allow(clippy::too_many_arguments)]
     fn gqa_attention(

@@ -384,7 +384,11 @@ impl<'a> Transformer<'a> {
 
             matvec_dispatch(cuda_ref, backend, &layer.w_gate, &xb, &mut gate);
             matvec_dispatch(cuda_ref, backend, &layer.w_up, &xb, &mut up);
-            backend.silu_mul_inplace(&mut gate, &up);
+            if self.cfg.arch == "spark2_5" {
+                backend.gelu_mul_inplace(&mut gate, &up);
+            } else {
+                backend.silu_mul_inplace(&mut gate, &up);
+            }
             matvec_dispatch(cuda_ref, backend, &layer.w_down, &gate, &mut proj);
             backend.add_inplace(&mut x, &proj);
         }
