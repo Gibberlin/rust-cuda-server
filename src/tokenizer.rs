@@ -321,20 +321,73 @@ impl Tokenizer {
         }
     }
 
-    pub fn decode_token(&self, id: u32) -> String {
+    pub fn decode_token_bytes(&self, id: u32) -> Vec<u8> {
         let Some(piece) = self.vocab.get(id as usize) else {
-            return String::new();
+            return Vec::new();
         };
         if piece.starts_with("<0x") && piece.ends_with('>') && piece.len() == 6 {
             if let Ok(byte) = u8::from_str_radix(&piece[3..5], 16) {
-                return String::from_utf8_lossy(&[byte]).into_owned();
+                return vec![byte];
             }
         }
         if self.is_bpe {
-            decode_gpt2_bytes(piece)
+            decode_gpt2_raw_bytes(piece)
         } else {
-            piece.replace('▁', " ")
+            piece.replace('▁', " ").into_bytes()
         }
+    }
+
+    pub fn decode_token(&self, id: u32) -> String {
+        String::from_utf8_lossy(&self.decode_token_bytes(id)).into_owned()
+    }
+}
+
+pub struct StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl StreamDecoder {
+    pub fn new() -> Self {
+        Self { pending: Vec::new() }
+    }
+
+    pub fn push(&mut self, tokenizer: &Tokenizer, id: u32) -> String {
+        self.pending.extend_from_slice(&tokenizer.decode_token_bytes(id));
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&self.pending[..valid_up_to]).unwrap();
+                        out.push_str(valid);
+                        self.pending.drain(..valid_up_to);
+                    }
+                    if let Some(err_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..err_len);
+                    } else {
+                        // Incomplete UTF-8 sequence at end; wait for next token.
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        s
     }
 }
 
@@ -377,48 +430,147 @@ fn encode_gpt2_bytes(text: &str) -> String {
     text.as_bytes().iter().map(|&b| gpt2_byte_to_char(b)).collect()
 }
 
-fn bpe_pretokenize(text: &str) -> Vec<String> {
+fn is_cjk_or_kana(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FA5 | 0x3040..=0x309F | 0x30A0..=0x30FF)
+}
+
+fn is_ascii_punct_or_sym(c: char) -> bool {
+    matches!(
+        c,
+        '!' | '"' | '#' | '$' | '%' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | '/'
+            | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '_' | '`' | '{'
+            | '|' | '}' | '~'
+    )
+}
+
+fn is_punct_or_sym(c: char) -> bool {
+    is_ascii_punct_or_sym(c)
+        || matches!(
+            c as u32,
+            0x2000..=0x206F | 0x3000..=0x303F | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65
+        )
+}
+
+pub(crate) fn bpe_pretokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut chunks = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let mut chunk = String::new();
-        if chars[i] == ' ' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+        let c = chars[i];
+        // 1. \p{N}{1,3}
+        if c.is_numeric() {
+            let mut chunk = String::new();
+            let mut count = 0;
+            while i < chars.len() && chars[i].is_numeric() && count < 3 {
+                chunk.push(chars[i]);
+                i += 1;
+                count += 1;
+            }
+            chunks.push(chunk);
+            continue;
+        }
+        // 2. [一-龥぀-ゟ゠-ヿ]+
+        if is_cjk_or_kana(c) {
+            let mut chunk = String::new();
+            while i < chars.len() && is_cjk_or_kana(chars[i]) {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+            chunks.push(chunk);
+            continue;
+        }
+        // 3. [\r\n]
+        if c == '\r' || c == '\n' {
+            chunks.push(c.to_string());
+            i += 1;
+            continue;
+        }
+        // 4. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+        if is_ascii_punct_or_sym(c) && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
+            let mut chunk = String::new();
+            chunk.push(c);
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+            chunks.push(chunk);
+            continue;
+        }
+        // 5. [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+        if !c.is_alphabetic()
+            && !is_punct_or_sym(c)
+            && i + 1 < chars.len()
+            && chars[i + 1].is_alphabetic()
+            && !is_cjk_or_kana(chars[i + 1])
+        {
+            let mut chunk = String::new();
+            chunk.push(c);
+            i += 1;
+            while i < chars.len() && chars[i].is_alphabetic() && !is_cjk_or_kana(chars[i]) {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+            chunks.push(chunk);
+            continue;
+        }
+        if c.is_alphabetic() {
+            let mut chunk = String::new();
+            while i < chars.len() && chars[i].is_alphabetic() && !is_cjk_or_kana(chars[i]) {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+            chunks.push(chunk);
+            continue;
+        }
+        // 6.  ?[\p{P}\p{S}]+
+        if c == ' ' && i + 1 < chars.len() && is_punct_or_sym(chars[i + 1]) {
+            let mut chunk = String::new();
             chunk.push(' ');
             i += 1;
+            while i < chars.len() && is_punct_or_sym(chars[i]) {
+                chunk.push(chars[i]);
+                i += 1;
+            }
+            chunks.push(chunk);
+            continue;
         }
-        if chars[i].is_alphabetic() {
-            while i < chars.len() && chars[i].is_alphabetic() {
+        if is_punct_or_sym(c) {
+            let mut chunk = String::new();
+            while i < chars.len() && is_punct_or_sym(chars[i]) {
                 chunk.push(chars[i]);
                 i += 1;
             }
-        } else if chars[i].is_numeric() {
-            while i < chars.len() && chars[i].is_numeric() {
-                chunk.push(chars[i]);
-                i += 1;
-            }
-        } else if chars[i] == '\r' || chars[i] == '\n' {
-            while i < chars.len() && (chars[i] == '\r' || chars[i] == '\n') {
-                chunk.push(chars[i]);
-                i += 1;
-            }
-        } else if chars[i].is_whitespace() {
+            chunks.push(chunk);
+            continue;
+        }
+        // 7. \s+(?!\S)|\s+ — keep the last space before a non-space if it can attach to the next token
+        if c.is_whitespace() {
+            let mut chunk = String::new();
             while i < chars.len() && chars[i].is_whitespace() && chars[i] != '\r' && chars[i] != '\n' {
+                // Leave a single ' ' if the next char is a letter or punct so rule 5/6 attaches it.
+                if chars[i] == ' '
+                    && i + 1 < chars.len()
+                    && ((chars[i + 1].is_alphabetic() && !is_cjk_or_kana(chars[i + 1]))
+                        || is_punct_or_sym(chars[i + 1]))
+                {
+                    break;
+                }
                 chunk.push(chars[i]);
                 i += 1;
             }
-        } else {
-            while i < chars.len() && !chars[i].is_alphabetic() && !chars[i].is_numeric() && !chars[i].is_whitespace() {
-                chunk.push(chars[i]);
-                i += 1;
+            if !chunk.is_empty() {
+                chunks.push(chunk);
+                continue;
             }
         }
-        chunks.push(chunk);
+        chunks.push(c.to_string());
+        i += 1;
     }
     chunks
 }
 
-fn decode_gpt2_bytes(piece: &str) -> String {
+fn decode_gpt2_raw_bytes(piece: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(piece.len());
     for ch in piece.chars() {
         if let Some(b) = gpt2_char_to_byte(ch) {
@@ -428,5 +580,5 @@ fn decode_gpt2_bytes(piece: &str) -> String {
             bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }

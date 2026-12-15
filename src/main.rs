@@ -27,6 +27,7 @@ struct CliArgs {
     prompt: Option<String>,
     interactive: bool,
     serve_port: Option<u16>,
+    mcp_stdio: bool,
     max_tokens: usize,
     n_ctx: Option<usize>,
     n_gpu_layers: usize,
@@ -93,6 +94,7 @@ fn select_model_interactively() -> Result<String, String> {
 struct SavedConfig {
     model_path: Option<String>,
     serve_port: Option<u16>,
+    port: Option<u16>,
     max_tokens: Option<usize>,
     n_ctx: Option<usize>,
     n_gpu_layers: Option<usize>,
@@ -128,6 +130,7 @@ fn load_saved_config() -> SavedConfig {
         return SavedConfig {
             model_path: obj.get("model_path").and_then(server::JsonValue::as_str).map(str::to_string),
             serve_port,
+            port,
             max_tokens: obj.get("max_tokens").and_then(server::JsonValue::as_f64).map(|v| (v.max(1.0)) as usize),
             n_ctx: obj.get("n_ctx").and_then(server::JsonValue::as_f64).filter(|&v| v > 0.0).map(|v| v as usize),
             n_gpu_layers: obj.get("n_gpu_layers").and_then(server::JsonValue::as_f64).map(|v| (v.max(0.0)) as usize),
@@ -150,13 +153,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Err(
-            "Usage: llama-rs-cuda [--setup] [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [--foreground] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
+            "Usage: llama-rs-cuda [--setup] [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [--mcp] [--foreground] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
                 .to_string(),
         );
     }
 
     let force_setup = args.iter().any(|a| a == "--setup");
-    let foreground = args.iter().any(|a| a == "--foreground" || a == "--headless-worker");
+    let headless_worker = args.iter().any(|a| a == "--headless-worker");
+    let foreground = args.iter().any(|a| a == "--foreground") || headless_worker;
     let config_path = default_config_path();
     let has_model_flag = args.iter().any(|a| a == "-m" || a == "--model");
 
@@ -172,9 +176,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut interactive = false;
     let mut serve_port = if has_model_flag { None } else { saved.serve_port };
     let mut explicit_serve = false;
+    let mut mcp_stdio = false;
+    let saved_port = saved.port.unwrap_or(8080);
     let mut max_tokens = saved.max_tokens.unwrap_or(256);
     let mut n_ctx = saved.n_ctx;
-    let mut n_gpu_layers = saved.n_gpu_layers.unwrap_or_else(|| if is_cuda_compiled() { 20 } else { 0 });
+    let mut n_gpu_layers = saved.n_gpu_layers.unwrap_or_else(|| if is_cuda_compiled() { 99 } else { 0 });
     let mut sampler = SamplerConfig::default();
     if let Some(t) = saved.temp {
         sampler.temp = t;
@@ -208,6 +214,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 serve_port = Some(next(i)?.parse().map_err(|_| "invalid --serve port")?);
                 explicit_serve = true;
                 i += 2;
+            }
+            "--mcp" => {
+                mcp_stdio = true;
+                i += 1;
             }
             "-n" | "--n-predict" => {
                 max_tokens = next(i)?.parse().map_err(|_| "invalid -n")?;
@@ -245,27 +255,50 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
+    let model_path = match model_path {
+        Some(p) => p,
+        None => select_model_interactively()?,
+    };
+
+    if !headless_worker && !explicit_serve && !interactive && !mcp_stdio && prompt.is_none() && !has_model_flag {
+        eprintln!("Model: {model_path} (ngl={n_gpu_layers})");
+        eprintln!("Select mode:");
+        eprintln!("  [1] Interactive CLI Chat");
+        eprintln!("  [2] MCP + OpenAI Server (http://127.0.0.1:{saved_port})");
+        eprint!("Choice [1-2] (default: 1): ");
+        let _ = io::stderr().flush();
+        let mut choice = String::new();
+        let _ = io::stdin().read_line(&mut choice);
+        match choice.trim() {
+            "2" => {
+                serve_port = Some(saved_port);
+                explicit_serve = true;
+            }
+            _ => {
+                serve_port = None;
+                interactive = true;
+            }
+        }
+    }
+
     if let (Some(port), false, false) = (serve_port, explicit_serve, foreground) {
         if let Ok(exe) = env::current_exe() {
             let log_dir = exe.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
             if let Err(e) = setup_gui::spawn_headless(&exe, &["--headless-worker"], &log_dir) {
                 return Err(format!("failed to start headless server: {e}"));
             }
-            eprintln!("Started llama-rs-cuda headlessly on http://127.0.0.1:{port}/v1 (logs: server.log)");
+            eprintln!("Started llama-rs-cuda headlessly on http://127.0.0.1:{port} (logs: server.log)");
             process::exit(0);
         }
     }
 
-    let model_path = match model_path {
-        Some(p) => p,
-        None => select_model_interactively()?,
-    };
-    let interactive = interactive || (prompt.is_none() && serve_port.is_none());
+    let interactive = interactive || (prompt.is_none() && serve_port.is_none() && !mcp_stdio);
     Ok(CliArgs {
         model_path,
         prompt,
         interactive,
         serve_port,
+        mcp_stdio,
         max_tokens,
         n_ctx,
         n_gpu_layers,
@@ -303,6 +336,7 @@ fn generate_turn(
     }
 
     let mut stdout = io::stdout();
+    let mut decoder = tokenizer::StreamDecoder::new();
     for _ in 0..max_tokens {
         if *pos >= model.cfg.n_ctx {
             break;
@@ -311,11 +345,17 @@ fn generate_turn(
         if Some(next_tok) == tokenizer.eos_id {
             break;
         }
-        let piece = tokenizer.decode_token(next_tok);
-        print!("{piece}");
-        let _ = stdout.flush();
+        let piece = decoder.push(tokenizer, next_tok);
+        if !piece.is_empty() {
+            print!("{piece}");
+            let _ = stdout.flush();
+        }
         logits = model.forward_token(backend, kv, next_tok, *pos);
         *pos += 1;
+    }
+    let tail = decoder.finish();
+    if !tail.is_empty() {
+        print!("{tail}");
     }
     println!();
 }
@@ -349,10 +389,11 @@ fn main() {
         backend.name().to_string()
     };
     eprintln!(
-        "loaded arch={} layers={} gpu_layers={} embd={} head={}/{} vocab={} ctx={} backend={} cuda_compiled={}",
+        "loaded arch={} layers={} gpu_layers={} output_gpu={} embd={} head={}/{} vocab={} ctx={} backend={} cuda_compiled={}",
         model.cfg.arch,
         model.cfg.n_layers,
         model.gpu_layers_loaded,
+        model.output.gpu.is_some(),
         model.cfg.n_embd,
         model.cfg.n_head,
         model.cfg.n_head_kv,
@@ -361,6 +402,20 @@ fn main() {
         backend_label,
         is_cuda_compiled(),
     );
+
+    if cli.mcp_stdio {
+        let srv_cfg = server::ServerConfig {
+            port: 0,
+            model_id: server::model_id_from_path(&cli.model_path),
+            default_max_tokens: cli.max_tokens,
+            sampler: cli.sampler,
+        };
+        if let Err(e) = server::serve_mcp_stdio(&model, &tokenizer, &backend, &srv_cfg) {
+            eprintln!("mcp error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
 
     if let Some(port) = cli.serve_port {
         let srv_cfg = server::ServerConfig {
@@ -549,5 +604,11 @@ mod tests {
         assert!((gate[0] - 0.0).abs() < 1e-5);
         let expected = (2.0f32 / (1.0 + (-2.0f32).exp())) * 3.0;
         assert!((gate[1] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bpe_pretokenize_matches_spark() {
+        let chunks = tokenizer::bpe_pretokenize("  hello, there! 2026\r\n");
+        assert_eq!(chunks, vec![" ", " hello", ",", " there", "!", " ", "202", "6", "\r", "\n"]);
     }
 }

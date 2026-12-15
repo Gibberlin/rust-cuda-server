@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::backend::Backend;
 use crate::model::{KvCache, Transformer};
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{StreamDecoder, Tokenizer};
 
 pub struct ServerConfig {
     pub port: u16,
@@ -31,9 +31,10 @@ pub fn serve(
 ) -> std::io::Result<()> {
     let addr = format!("127.0.0.1:{}", cfg.port);
     let listener = TcpListener::bind(&addr)?;
-    eprintln!("OpenAI-compatible server listening on http://{addr}/v1");
+    eprintln!("Server listening on http://{addr}");
+    eprintln!("  MCP  http://{addr}/mcp");
+    eprintln!("  API  http://{addr}/v1/chat/completions");
     eprintln!("  GET  http://{addr}/v1/models");
-    eprintln!("  POST http://{addr}/v1/chat/completions");
 
     let mut req_counter: u64 = 0;
     for stream in listener.incoming() {
@@ -77,6 +78,7 @@ fn handle_connection(
             );
             write_response(stream, "200 OK", "application/json", &resp)
         }
+        ("POST", "/mcp") => handle_mcp_http(stream, model, tokenizer, backend, cfg, &body),
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
             let req = match parse_chat_request(&body, cfg, tokenizer) {
                 Ok(r) => r,
@@ -93,6 +95,133 @@ fn handle_connection(
             "application/json",
             r#"{"error":{"message":"not found","type":"not_found"}}"#,
         ),
+    }
+}
+
+pub fn serve_mcp_stdio(
+    model: &Transformer,
+    tokenizer: &Tokenizer,
+    backend: &dyn Backend,
+    cfg: &ServerConfig,
+) -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_mcp_json(trimmed, model, tokenizer, backend, cfg) {
+            writeln!(stdout, "{resp}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_mcp_http(
+    stream: &mut TcpStream,
+    model: &Transformer,
+    tokenizer: &Tokenizer,
+    backend: &dyn Backend,
+    cfg: &ServerConfig,
+    body: &str,
+) -> std::io::Result<()> {
+    match handle_mcp_json(body, model, tokenizer, backend, cfg) {
+        Some(resp) => write_response(stream, "200 OK", "application/json", &resp),
+        None => write_response(stream, "202 Accepted", "application/json", "{}"),
+    }
+}
+
+fn handle_mcp_json(
+    body: &str,
+    model: &Transformer,
+    tokenizer: &Tokenizer,
+    backend: &dyn Backend,
+    cfg: &ServerConfig,
+) -> Option<String> {
+    let root = match parse_json(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(format!(
+                r#"{{"jsonrpc":"2.0","id":null,"error":{{"code":-32700,"message":"{}"}}}}"#,
+                json_escape(&e)
+            ));
+        }
+    };
+    let obj = root.as_object()?;
+    let method = obj.get("method").and_then(JsonValue::as_str).unwrap_or("");
+    let id_json = match obj.get("id") {
+        Some(JsonValue::Number(n)) => format!("{}", *n as i64),
+        Some(JsonValue::String(s)) => format!("\"{}\"", json_escape(s)),
+        _ => return None, // notification
+    };
+
+    match method {
+        "initialize" => Some(format!(
+            r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"llama-rs-cuda","version":"0.1.0"}}}}}}"#
+        )),
+        "tools/list" => Some(format!(
+            r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"tools":[{{"name":"generate","description":"Generate text with the loaded local GGUF LLM ({})","inputSchema":{{"type":"object","properties":{{"prompt":{{"type":"string"}},"max_tokens":{{"type":"integer"}}}}, "required":["prompt"]}}}}]}}}}"#,
+            json_escape(&cfg.model_id)
+        )),
+        "tools/call" => {
+            let params = obj.get("params").and_then(JsonValue::as_object);
+            let args = params.and_then(|p| p.get("arguments")).and_then(JsonValue::as_object);
+            let prompt = args
+                .and_then(|a| a.get("prompt"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let max_tokens = args
+                .and_then(|a| a.get("max_tokens"))
+                .and_then(JsonValue::as_f64)
+                .map(|v| (v.max(1.0)) as usize)
+                .unwrap_or(cfg.default_max_tokens);
+
+            let formatted = tokenizer.format_chat_turn(prompt, true);
+            let prompt_tokens = tokenizer.encode(&formatted, true);
+            let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
+            let mut kv = KvCache::new(model.cfg.n_layers, model.cfg.n_ctx, kv_dim);
+            let mut sampler = Sampler::new(cfg.sampler);
+            let mut pos = 0usize;
+            let mut logits = Vec::new();
+            for &tok in &prompt_tokens {
+                if pos >= model.cfg.n_ctx {
+                    break;
+                }
+                logits = model.forward_token(backend, &mut kv, tok, pos);
+                pos += 1;
+            }
+            let mut out = String::new();
+            let mut decoder = StreamDecoder::new();
+            if !logits.is_empty() {
+                for _ in 0..max_tokens {
+                    if pos >= model.cfg.n_ctx {
+                        break;
+                    }
+                    let next_tok = sampler.sample(&logits);
+                    if Some(next_tok) == tokenizer.eos_id {
+                        break;
+                    }
+                    out.push_str(&decoder.push(tokenizer, next_tok));
+                    logits = model.forward_token(backend, &mut kv, next_tok, pos);
+                    pos += 1;
+                }
+            }
+            out.push_str(&decoder.finish());
+            Some(format!(
+                r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"content":[{{"type":"text","text":"{}"}}]}}}}"#,
+                json_escape(&out)
+            ))
+        }
+        _ => Some(format!(
+            r#"{{"jsonrpc":"2.0","id":{id_json},"error":{{"code":-32601,"message":"Method not found"}}}}"#
+        )),
     }
 }
 
@@ -216,6 +345,7 @@ fn run_completion(
         )?;
 
         let mut finish_reason = "length";
+        let mut decoder = StreamDecoder::new();
         if !logits.is_empty() {
             for _ in 0..req.max_tokens {
                 if pos >= model.cfg.n_ctx {
@@ -226,17 +356,27 @@ fn run_completion(
                     finish_reason = "stop";
                     break;
                 }
-                let piece = tokenizer.decode_token(next_tok);
-                let chunk = format!(
-                    "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                    json_escape(&piece)
-                );
-                stream.write_all(chunk.as_bytes())?;
-                stream.flush()?;
+                let piece = decoder.push(tokenizer, next_tok);
+                if !piece.is_empty() {
+                    let chunk = format!(
+                        "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                        json_escape(&piece)
+                    );
+                    stream.write_all(chunk.as_bytes())?;
+                    stream.flush()?;
+                }
 
                 logits = model.forward_token(backend, &mut kv, next_tok, pos);
                 pos += 1;
             }
+        }
+        let tail = decoder.finish();
+        if !tail.is_empty() {
+            let chunk = format!(
+                "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                json_escape(&tail)
+            );
+            stream.write_all(chunk.as_bytes())?;
         }
         let end_chunk = format!(
             "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: [DONE]\n\n"
@@ -248,6 +388,7 @@ fn run_completion(
     let mut generated = String::new();
     let mut completion_tokens = 0usize;
     let mut finish_reason = "length";
+    let mut decoder = StreamDecoder::new();
     if !logits.is_empty() {
         for _ in 0..req.max_tokens {
             if pos >= model.cfg.n_ctx {
@@ -258,12 +399,13 @@ fn run_completion(
                 finish_reason = "stop";
                 break;
             }
-            generated.push_str(&tokenizer.decode_token(next_tok));
+            generated.push_str(&decoder.push(tokenizer, next_tok));
             completion_tokens += 1;
             logits = model.forward_token(backend, &mut kv, next_tok, pos);
             pos += 1;
         }
     }
+    generated.push_str(&decoder.finish());
 
     let prompt_count = prompt_tokens.len();
     let total_tokens = prompt_count + completion_tokens;
@@ -378,6 +520,7 @@ impl JsonValue {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct JsonObjectRef<'a>(&'a [(String, JsonValue)]);
 
 impl<'a> JsonObjectRef<'a> {

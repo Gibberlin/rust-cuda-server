@@ -180,6 +180,12 @@ impl<'a> Transformer<'a> {
         let cuda = if n_gpu_layers > 0 { CudaContext::new() } else { None };
         let mut gpu_layers_loaded = 0usize;
         let mut vram_full = false;
+        let mut output = output;
+        if cuda.is_some() && n_gpu_layers >= n_layers {
+            if !output.upload_to_gpu() {
+                output.clear_gpu();
+            }
+        }
 
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
@@ -387,7 +393,7 @@ impl<'a> Transformer<'a> {
         backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
 
         let mut logits = vec![0.0f32; self.cfg.n_vocab];
-        backend.matvec(&self.output, &xb, &mut logits);
+        matvec_dispatch(cuda_ref, backend, &self.output, &xb, &mut logits);
         logits
     }
 }
