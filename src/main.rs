@@ -5,6 +5,7 @@ mod model;
 mod quant;
 mod sampler;
 mod server;
+mod setup_gui;
 mod tokenizer;
 
 use std::env;
@@ -136,13 +137,33 @@ fn load_saved_config() -> SavedConfig {
     SavedConfig::default()
 }
 
+fn default_config_path() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("config.json");
+        }
+    }
+    PathBuf::from("config.json")
+}
+
 fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Err(
-            "Usage: llama-rs-cuda [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
+            "Usage: llama-rs-cuda [--setup] [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [--foreground] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
                 .to_string(),
         );
+    }
+
+    let force_setup = args.iter().any(|a| a == "--setup");
+    let foreground = args.iter().any(|a| a == "--foreground" || a == "--headless-worker");
+    let config_path = default_config_path();
+    let has_model_flag = args.iter().any(|a| a == "-m" || a == "--model");
+
+    if force_setup || (!has_model_flag && !config_path.exists() && !PathBuf::from("config.json").exists()) {
+        if !setup_gui::run_setup_gui(&config_path)? {
+            process::exit(0);
+        }
     }
 
     let saved = load_saved_config();
@@ -150,6 +171,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut prompt = None;
     let mut interactive = false;
     let mut serve_port = saved.serve_port;
+    let mut explicit_serve = false;
     let mut max_tokens = saved.max_tokens.unwrap_or(256);
     let mut n_ctx = saved.n_ctx;
     let mut n_gpu_layers = saved.n_gpu_layers.unwrap_or_else(|| if is_cuda_compiled() { 20 } else { 0 });
@@ -167,6 +189,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 .ok_or_else(|| format!("missing value for {flag}"))
         };
         match flag {
+            "--setup" | "--foreground" | "--headless-worker" => {
+                i += 1;
+            }
             "-m" | "--model" => {
                 model_path = Some(next(i)?.to_string());
                 i += 2;
@@ -181,6 +206,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--serve" => {
                 serve_port = Some(next(i)?.parse().map_err(|_| "invalid --serve port")?);
+                explicit_serve = true;
                 i += 2;
             }
             "-n" | "--n-predict" => {
@@ -216,6 +242,17 @@ fn parse_args() -> Result<CliArgs, String> {
                 i += 2;
             }
             other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    if let (Some(port), false, false) = (serve_port, explicit_serve, foreground) {
+        if let Ok(exe) = env::current_exe() {
+            let log_dir = exe.parent().map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            if let Err(e) = setup_gui::spawn_headless(&exe, &["--headless-worker"], &log_dir) {
+                return Err(format!("failed to start headless server: {e}"));
+            }
+            eprintln!("Started llama-rs-cuda headlessly on http://127.0.0.1:{port}/v1 (logs: server.log)");
+            process::exit(0);
         }
     }
 
