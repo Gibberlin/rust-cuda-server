@@ -444,6 +444,29 @@ int cuda_copy_d2h(void * dst, const void * src, size_t bytes) {
     return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
 
+int cuda_get_device_info(int * count_out, char * name_buf, int name_cap, size_t * free_bytes_out, size_t * total_bytes_out) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        if (count_out) *count_out = 0;
+        return -1;
+    }
+    if (count_out) *count_out = count;
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && name_buf && name_cap > 0) {
+        int i = 0;
+        for (; i < name_cap - 1 && prop.name[i] != '\0'; ++i) {
+            name_buf[i] = prop.name[i];
+        }
+        name_buf[i] = '\0';
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        if (free_bytes_out) *free_bytes_out = free_b;
+        if (total_bytes_out) *total_bytes_out = total_b;
+    }
+    return 0;
+}
+
 void cuda_silu_mul_f32(float * gate, const float * up, int n, cudaStream_t stream) {
     int blocks = (n + 255) / 256;
     k_silu_mul_f32<<<blocks, 256, 0, stream>>>(gate, up, n);

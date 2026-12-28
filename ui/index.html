@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>llama-rs-cuda</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">llama-rs-cuda</div>
+        <div class="brand-sub">Local GGUF + CUDA Engine</div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-view="dashboard">Dashboard</button>
+        <button class="nav-btn" data-view="settings">Settings</button>
+        <button class="nav-btn" data-view="preflight">System Checks</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="sidebarStatus">
+          <span class="dot stopped" id="sidebarDot"></span>
+          <span id="sidebarStatusText">Server Stopped</span>
+        </div>
+        <div class="hw-mini" id="sidebarHw">Checking hardware...</div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <!-- Pre-flight / Requirements Not Met View -->
+      <section id="view-preflight" class="view">
+        <div class="page-header">
+          <div>
+            <h2 id="preflightTitle">System Requirements Check</h2>
+            <p class="muted" id="preflightSubtitle">Verifying GPU, CPU, disk space, and model compatibility.</p>
+          </div>
+          <button id="btnRecheck" class="btn secondary">Re-check</button>
+        </div>
+
+        <div id="preflightAlert" class="alert error hidden">
+          <strong>Requirements Not Met:</strong> Fix the required items below before starting the inference server.
+        </div>
+
+        <div id="checksList" class="checks-list"></div>
+      </section>
+
+      <!-- Dashboard View -->
+      <section id="view-dashboard" class="view active">
+        <div class="page-header">
+          <div>
+            <h2>Inference Server Dashboard</h2>
+            <p class="muted" id="dashModelLabel">No model loaded</p>
+          </div>
+          <div class="actions">
+            <button id="btnStart" class="btn primary">Start Server</button>
+            <button id="btnStop" class="btn danger" disabled>Stop</button>
+            <button id="btnRestart" class="btn secondary" disabled>Restart</button>
+          </div>
+        </div>
+
+        <div id="dashError" class="alert error hidden"></div>
+
+        <div class="cards">
+          <div class="card">
+            <div class="card-label">Status</div>
+            <div class="card-value" id="cardStatus">Stopped</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Backend</div>
+            <div class="card-value" id="cardBackend">—</div>
+          </div>
+          <div class="card">
+            <div class="card-label">GPU Offload</div>
+            <div class="card-value" id="cardGpuLayers">—</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Endpoints</div>
+            <div class="card-value small" id="cardEndpoints">—</div>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="panel">
+            <div class="panel-header">
+              <span>Quick Chat Test</span>
+              <button id="btnClearChat" class="btn small secondary">Clear</button>
+            </div>
+            <div id="chatMessages" class="chat-messages"></div>
+            <div class="chat-composer">
+              <input id="chatInput" type="text" placeholder="Send a test prompt to the local server..." />
+              <button id="btnSendChat" class="btn primary">Send</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <span>Live Server Logs</span>
+              <span class="muted small">Auto-refreshes</span>
+            </div>
+            <pre id="logsBox" class="logs-box"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings View -->
+      <section id="view-settings" class="view">
+        <div class="page-header">
+          <div>
+            <h2>Settings</h2>
+            <p class="muted">Saved to <code>%APPDATA%\llama-rs-cuda\config.json</code></p>
+          </div>
+          <div class="actions">
+            <button id="btnSaveSettings" class="btn secondary">Save Settings</button>
+            <button id="btnSaveRestart" class="btn primary">Save &amp; Restart Server</button>
+          </div>
+        </div>
+
+        <div id="settingsMsg" class="alert hidden"></div>
+
+        <form id="settingsForm" class="settings-grid">
+          <div class="panel">
+            <h3>Model &amp; Server</h3>
+            <div class="field">
+              <label for="setModelPath">GGUF Model File</label>
+              <div class="input-row">
+                <input id="setModelPath" type="text" placeholder="C:\path\to\model.gguf" />
+                <button id="btnBrowseModel" type="button" class="btn secondary">Browse...</button>
+              </div>
+              <div id="modelValidation" class="hint"></div>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="setPort">HTTP / MCP Port</label>
+                <input id="setPort" type="number" min="1" max="65535" />
+              </div>
+              <div class="field">
+                <label for="setCtx">Context Size (n_ctx)</label>
+                <input id="setCtx" type="number" min="128" max="131072" step="256" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="setNgl">GPU Layers (n_gpu_layers / --ngl)</label>
+              <input id="setNgl" type="number" min="0" max="256" />
+            </div>
+
+            <label class="check-field">
+              <input id="setAutoStart" type="checkbox" />
+              <span>Auto-start server when app launches</span>
+            </label>
+            <label class="check-field">
+              <input id="setMinTray" type="checkbox" />
+              <span>Minimize to system tray on close</span>
+            </label>
+            <label class="check-field">
+              <input id="setAutostartOs" type="checkbox" />
+              <span>Launch on Windows startup</span>
+            </label>
+          </div>
+
+          <div class="panel">
+            <h3>Sampling Parameters</h3>
+            <div class="field-row">
+              <div class="field">
+                <label for="setMaxTokens">Max Tokens</label>
+                <input id="setMaxTokens" type="number" min="1" max="32768" />
+              </div>
+              <div class="field">
+                <label for="setTemp">Temperature</label>
+                <input id="setTemp" type="number" step="0.05" min="0" max="2" />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="setTopK">Top-K</label>
+                <input id="setTopK" type="number" min="0" max="1000" />
+              </div>
+              <div class="field">
+                <label for="setTopP">Top-P</label>
+                <input id="setTopP" type="number" step="0.05" min="0" max="1" />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="setMinP">Min-P</label>
+                <input id="setMinP" type="number" step="0.01" min="0" max="1" />
+              </div>
+              <div class="field">
+                <label for="setRepeatPenalty">Repeat Penalty</label>
+                <input id="setRepeatPenalty" type="number" step="0.05" min="1" max="2" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="setSeed">Seed</label>
+              <input id="setSeed" type="number" min="0" />
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

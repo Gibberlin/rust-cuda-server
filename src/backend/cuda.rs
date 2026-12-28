@@ -1,7 +1,7 @@
 use crate::quant::GgmlType;
 
 #[cfg(has_cuda)]
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 #[cfg(has_cuda)]
 use std::ptr;
 #[cfg(has_cuda)]
@@ -20,6 +20,55 @@ extern "C" {
     pub fn cuda_free_ptr(dev_ptr: *mut c_void);
     pub fn cuda_copy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn cuda_copy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn cuda_get_device_info(
+        count_out: *mut i32,
+        name_buf: *mut c_char,
+        name_cap: i32,
+        free_bytes_out: *mut usize,
+        total_bytes_out: *mut usize,
+    ) -> i32;
+}
+
+#[derive(Debug, Clone)]
+pub struct CudaDeviceInfo {
+    pub device_count: usize,
+    pub name: String,
+    pub free_vram_mb: usize,
+    pub total_vram_mb: usize,
+}
+
+#[cfg(has_cuda)]
+pub fn query_cuda_device() -> Option<CudaDeviceInfo> {
+    let mut count: i32 = 0;
+    let mut name_buf = [0 as c_char; 256];
+    let mut free_b: usize = 0;
+    let mut total_b: usize = 0;
+    let rc = unsafe {
+        cuda_get_device_info(
+            &mut count,
+            name_buf.as_mut_ptr(),
+            name_buf.len() as i32,
+            &mut free_b,
+            &mut total_b,
+        )
+    };
+    if rc != 0 || count <= 0 {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Some(CudaDeviceInfo {
+        device_count: count as usize,
+        name,
+        free_vram_mb: free_b / (1024 * 1024),
+        total_vram_mb: total_b / (1024 * 1024),
+    })
+}
+
+#[cfg(not(has_cuda))]
+pub fn query_cuda_device() -> Option<CudaDeviceInfo> {
+    None
 }
 
 pub fn is_cuda_compiled() -> bool {

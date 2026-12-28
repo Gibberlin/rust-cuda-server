@@ -451,7 +451,7 @@ fn is_punct_or_sym(c: char) -> bool {
         )
 }
 
-pub(crate) fn bpe_pretokenize(text: &str) -> Vec<String> {
+pub fn bpe_pretokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut chunks = Vec::new();
     let mut i = 0;

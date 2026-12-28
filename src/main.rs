@@ -1,12 +1,4 @@
-mod backend;
-mod gguf;
-mod mmap;
-mod model;
-mod quant;
-mod sampler;
-mod server;
 mod setup_gui;
-mod tokenizer;
 
 use std::env;
 use std::fs;
@@ -14,13 +6,14 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process;
 
-use backend::cpu_avx2::CpuAvx2Backend;
-use backend::cuda::is_cuda_compiled;
-use backend::Backend;
-use gguf::GgufFile;
-use model::{KvCache, Transformer};
-use sampler::{Sampler, SamplerConfig};
-use tokenizer::Tokenizer;
+use llama_rs_cuda::backend::cpu_avx2::CpuAvx2Backend;
+use llama_rs_cuda::backend::cuda::is_cuda_compiled;
+use llama_rs_cuda::backend::Backend;
+use llama_rs_cuda::gguf::GgufFile;
+use llama_rs_cuda::model::{KvCache, Transformer};
+use llama_rs_cuda::sampler::{Sampler, SamplerConfig};
+use llama_rs_cuda::tokenizer::Tokenizer;
+use llama_rs_cuda::{server, tokenizer};
 
 struct CliArgs {
     model_path: String,
@@ -511,7 +504,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::{
+    use llama_rs_cuda::quant::{
         dequantize_row_q4_0, dequantize_row_q4_k, dequantize_row_q6_k, dequantize_row_q8_0,
         f16_to_f32, f32_to_f16,
     };

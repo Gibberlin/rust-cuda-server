@@ -5,6 +5,7 @@
 *.exe
 release/config.json
 release/*.log
+src-tauri/resources/*.dll
 
 # Model weights (keep models/README.md tracked)
 *.gguf

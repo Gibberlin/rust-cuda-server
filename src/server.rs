@@ -1,7 +1,8 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::backend::Backend;
 use crate::model::{KvCache, Transformer};
@@ -29,25 +30,43 @@ pub fn serve(
     backend: &dyn Backend,
     cfg: &ServerConfig,
 ) -> std::io::Result<()> {
+    let never_stop = AtomicBool::new(false);
+    serve_with_shutdown(model, tokenizer, backend, cfg, &never_stop, &|msg| eprintln!("{msg}"))
+}
+
+pub fn serve_with_shutdown(
+    model: &Transformer,
+    tokenizer: &Tokenizer,
+    backend: &dyn Backend,
+    cfg: &ServerConfig,
+    shutdown: &AtomicBool,
+    on_log: &dyn Fn(&str),
+) -> std::io::Result<()> {
     let addr = format!("127.0.0.1:{}", cfg.port);
     let listener = TcpListener::bind(&addr)?;
-    eprintln!("Server listening on http://{addr}");
-    eprintln!("  MCP  http://{addr}/mcp");
-    eprintln!("  API  http://{addr}/v1/chat/completions");
-    eprintln!("  GET  http://{addr}/v1/models");
+    listener.set_nonblocking(true)?;
+    on_log(&format!("Server listening on http://{addr}"));
+    on_log(&format!("  MCP  http://{addr}/mcp"));
+    on_log(&format!("  API  http://{addr}/v1/chat/completions"));
+    on_log(&format!("  GET  http://{addr}/v1/models"));
 
     let mut req_counter: u64 = 0;
-    for stream in listener.incoming() {
-        match stream {
-            Ok(mut stream) => {
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
                 req_counter += 1;
                 if let Err(e) = handle_connection(&mut stream, model, tokenizer, backend, cfg, req_counter) {
-                    eprintln!("request error: {e}");
+                    on_log(&format!("request error: {e}"));
                 }
             }
-            Err(e) => eprintln!("accept error: {e}"),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => on_log(&format!("accept error: {e}")),
         }
     }
+    on_log("Server stopped.");
     Ok(())
 }
 
@@ -481,7 +500,7 @@ fn json_escape(s: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum JsonValue {
+pub enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
@@ -491,31 +510,31 @@ pub(crate) enum JsonValue {
 }
 
 impl JsonValue {
-    pub(crate) fn as_bool(&self) -> Option<bool> {
+    pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
-    pub(crate) fn as_f64(&self) -> Option<f64> {
+    pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Number(n) => Some(*n),
             _ => None,
         }
     }
-    pub(crate) fn as_str(&self) -> Option<&str> {
+    pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
-    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             Self::Array(a) => Some(a.as_slice()),
             _ => None,
         }
     }
-    pub(crate) fn as_object(&self) -> Option<JsonObjectRef<'_>> {
+    pub fn as_object(&self) -> Option<JsonObjectRef<'_>> {
         match self {
             Self::Object(entries) => Some(JsonObjectRef(entries)),
             _ => None,
@@ -524,15 +543,15 @@ impl JsonValue {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct JsonObjectRef<'a>(&'a [(String, JsonValue)]);
+pub struct JsonObjectRef<'a>(&'a [(String, JsonValue)]);
 
 impl<'a> JsonObjectRef<'a> {
-    pub(crate) fn get(&self, key: &str) -> Option<&'a JsonValue> {
+    pub fn get(&self, key: &str) -> Option<&'a JsonValue> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 }
 
-pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
+pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let input = input.trim_start_matches('\u{feff}');
     let bytes = input.as_bytes();
     let mut pos = 0;
