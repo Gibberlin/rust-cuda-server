@@ -1,9 +1,13 @@
+use std::collections::VecDeque;
+
 #[derive(Debug, Clone, Copy)]
 pub struct SamplerConfig {
     pub temp: f32,
     pub top_k: usize,
     pub top_p: f32,
     pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
     pub seed: u64,
 }
 
@@ -14,6 +18,8 @@ impl Default for SamplerConfig {
             top_k: 40,
             top_p: 0.9,
             min_p: 0.05,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
             seed: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -22,12 +28,17 @@ impl Default for SamplerConfig {
 pub struct Sampler {
     cfg: SamplerConfig,
     rng_state: u64,
+    recent: VecDeque<u32>,
 }
 
 impl Sampler {
     pub fn new(cfg: SamplerConfig) -> Self {
         let seed = if cfg.seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { cfg.seed };
-        Self { cfg, rng_state: seed }
+        Self {
+            cfg,
+            rng_state: seed,
+            recent: VecDeque::with_capacity(cfg.repeat_last_n + 1),
+        }
     }
 
     #[inline]
@@ -41,9 +52,39 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        if self.cfg.temp <= 0.0 {
-            return argmax(logits);
+        let mut adjusted;
+        let logits = if self.cfg.repeat_penalty > 1.0 && !self.recent.is_empty() {
+            adjusted = logits.to_vec();
+            for &tok in &self.recent {
+                if let Some(v) = adjusted.get_mut(tok as usize) {
+                    if *v > 0.0 {
+                        *v /= self.cfg.repeat_penalty;
+                    } else {
+                        *v *= self.cfg.repeat_penalty;
+                    }
+                }
+            }
+            &adjusted
+        } else {
+            logits
+        };
+
+        let picked = if self.cfg.temp <= 0.0 {
+            argmax(logits)
+        } else {
+            self.sample_stochastic(logits)
+        };
+
+        if self.cfg.repeat_last_n > 0 {
+            if self.recent.len() >= self.cfg.repeat_last_n {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(picked);
         }
+        picked
+    }
+
+    fn sample_stochastic(&mut self, logits: &[f32]) -> u32 {
 
         let mut candidates: Vec<(u32, f32)> = logits
             .iter()

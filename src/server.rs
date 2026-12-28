@@ -70,6 +70,9 @@ fn handle_connection(
     let path_only = path.split('?').next().unwrap_or(&path);
 
     match (method.as_str(), path_only) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_response(stream, "200 OK", "text/html; charset=utf-8", include_str!("../mcp tester/index.html"))
+        }
         ("GET", "/health") => write_response(stream, "200 OK", "application/json", r#"{"status":"ok"}"#),
         ("GET", "/v1/models") => {
             let escaped = json_escape(&cfg.model_id);
