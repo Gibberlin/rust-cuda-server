@@ -61,7 +61,7 @@ pub fn serve_with_shutdown(
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => on_log(&format!("accept error: {e}")),
         }
@@ -78,6 +78,7 @@ fn handle_connection(
     cfg: &ServerConfig,
     req_id: u64,
 ) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
     let Some((method, path, body)) = read_http_request(stream)? else {
         return Ok(());
     };
@@ -186,7 +187,7 @@ fn handle_mcp_json(
 
     match method {
         "initialize" => Some(format!(
-            r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"llama-rs-cuda","version":"0.1.0"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"ferrollama","version":"0.1.0"}}}}}}"#
         )),
         "tools/list" => Some(format!(
             r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{"tools":[{{"name":"generate","description":"Generate text with the loaded local GGUF LLM ({})","inputSchema":{{"type":"object","properties":{{"prompt":{{"type":"string"}},"max_tokens":{{"type":"integer"}}}}, "required":["prompt"]}}}}]}}}}"#,
@@ -341,16 +342,22 @@ fn run_completion(
 ) -> std::io::Result<()> {
     let prompt_tokens = tokenizer.encode(&req.prompt, true);
     let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
-    let mut kv = KvCache::new(model.cfg.n_layers, model.cfg.n_ctx, kv_dim);
+    let mut kv = if model.uses_gpu_workspace() {
+        KvCache::new(0, 0, 0)
+    } else {
+        KvCache::new(model.cfg.n_layers, model.cfg.n_ctx, kv_dim)
+    };
     let mut sampler = Sampler::new(req.sampler);
 
     let mut pos = 0usize;
     let mut logits = Vec::new();
-    for &tok in &prompt_tokens {
+    let total_prompt = prompt_tokens.len();
+    for (idx, &tok) in prompt_tokens.iter().enumerate() {
         if pos >= model.cfg.n_ctx {
             break;
         }
-        logits = model.forward_token(backend, &mut kv, tok, pos);
+        let need_logits = (idx + 1 == total_prompt) || (pos + 1 >= model.cfg.n_ctx);
+        logits = model.forward_token_with_logits(backend, &mut kv, tok, pos, need_logits);
         pos += 1;
     }
 

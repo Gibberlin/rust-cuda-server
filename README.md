@@ -1,4 +1,8 @@
-# llama-rs-cuda
+<p align="center">
+  <img src="docs/logo-hero.png" alt="FerroLlama — LLAMA.CPP IN RUST" width="594" />
+</p>
+
+# FerroLlama
 
 Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring an interactive CLI (`ollama`-style), an OpenAI-compatible HTTP server (compatible with OpenClaw), and an x86_64 AVX2 CPU fallback.
 
@@ -71,7 +75,7 @@ Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring
    ```powershell
    .\run-model.ps1
    ```
-   On the first run (or whenever source files change), `run-model.ps1` automatically initializes MSVC if `nvcc` is found, builds `target\release\llama-rs-cuda.exe`, and then lets you pick a model and launch either the **Interactive CLI** or the **HTTP Server**. Subsequent runs skip compilation and launch the `.exe` directly.
+   On the first run (or whenever source files change), `run-model.ps1` automatically initializes MSVC if `nvcc` is found, builds `target\release\ferrollama.exe`, and then lets you pick a model and launch either the **Interactive CLI** or the **HTTP Server**. Subsequent runs skip compilation and launch the `.exe` directly.
 
    Pass `-Rebuild` to force a clean rebuild:
    ```powershell
@@ -86,7 +90,7 @@ Once built, you can run the compiled binary directly without `cargo`:
 
 ### 1. Interactive CLI (default when `-p` is omitted)
 ```powershell
-.\target\release\llama-rs-cuda.exe -m models\lslm1-Q8_0.gguf --ngl 20
+.\target\release\ferrollama.exe -m models\lslm1-Q8_0.gguf --ngl 20
 ```
 Commands inside the `>>> ` prompt:
 - `/clear` (or `/reset`): clear KV cache and start a fresh conversation
@@ -95,13 +99,13 @@ Commands inside the `>>> ` prompt:
 
 ### 2. One-Shot Prompt
 ```powershell
-.\target\release\llama-rs-cuda.exe -m models\lslm1-Q8_0.gguf -p "Explain Rust ownership in two sentences." -n 128 --ngl 20
+.\target\release\ferrollama.exe -m models\lslm1-Q8_0.gguf -p "Explain Rust ownership in two sentences." -n 128 --ngl 20
 ```
 
 ### 3. OpenAI-Compatible HTTP Server (OpenClaw / API Clients)
 Start the server:
 ```powershell
-.\target\release\llama-rs-cuda.exe -m models\lslm1-Q8_0.gguf --ngl 20 --serve 8080
+.\target\release\ferrollama.exe -m models\lslm1-Q8_0.gguf --ngl 20 --serve 8080
 ```
 Available endpoints on `http://127.0.0.1:8080`:
 - `GET /health`

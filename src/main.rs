@@ -6,14 +6,14 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process;
 
-use llama_rs_cuda::backend::cpu_avx2::CpuAvx2Backend;
-use llama_rs_cuda::backend::cuda::is_cuda_compiled;
-use llama_rs_cuda::backend::Backend;
-use llama_rs_cuda::gguf::GgufFile;
-use llama_rs_cuda::model::{KvCache, Transformer};
-use llama_rs_cuda::sampler::{Sampler, SamplerConfig};
-use llama_rs_cuda::tokenizer::Tokenizer;
-use llama_rs_cuda::{server, tokenizer};
+use ferrollama::backend::cpu_avx2::CpuAvx2Backend;
+use ferrollama::backend::cuda::is_cuda_compiled;
+use ferrollama::backend::Backend;
+use ferrollama::gguf::GgufFile;
+use ferrollama::model::{KvCache, Transformer};
+use ferrollama::sampler::{Sampler, SamplerConfig};
+use ferrollama::tokenizer::Tokenizer;
+use ferrollama::{server, tokenizer};
 
 struct CliArgs {
     model_path: String,
@@ -146,7 +146,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Err(
-            "Usage: llama-rs-cuda [--setup] [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [--mcp] [--foreground] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
+            "Usage: ferrollama [--setup] [-m <model.gguf>] [-p <prompt>] [-i|--interactive] [--serve <port>] [--mcp] [--foreground] [-n <max_tokens>] [--temp <f32>] [--top-k <usize>] [--top-p <f32>] [--min-p <f32>] [--ngl <usize>] [--ctx <usize>] [--seed <u64>]"
                 .to_string(),
         );
     }
@@ -280,7 +280,7 @@ fn parse_args() -> Result<CliArgs, String> {
             if let Err(e) = setup_gui::spawn_headless(&exe, &["--headless-worker"], &log_dir) {
                 return Err(format!("failed to start headless server: {e}"));
             }
-            eprintln!("Started llama-rs-cuda headlessly on http://127.0.0.1:{port} (logs: server.log)");
+            eprintln!("Started FerroLlama headlessly on http://127.0.0.1:{port} (logs: server.log)");
             process::exit(0);
         }
     }
@@ -504,7 +504,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llama_rs_cuda::quant::{
+    use ferrollama::quant::{
         dequantize_row_q4_0, dequantize_row_q4_k, dequantize_row_q6_k, dequantize_row_q8_0,
         f16_to_f32, f32_to_f16,
     };

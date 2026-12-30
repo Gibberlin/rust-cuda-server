@@ -926,6 +926,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrollama"
+version = "0.1.0"
+
+[[package]]
+name = "ferrollama-desktop"
+version = "0.1.0"
+dependencies = [
+ "ferrollama",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-dialog",
+ "tauri-plugin-single-instance",
+]
+
+[[package]]
 name = "field-offset"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1824,24 +1842,6 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
-
-[[package]]
-name = "llama-rs-cuda"
-version = "0.1.0"
-
-[[package]]
-name = "llama-rs-cuda-desktop"
-version = "0.1.0"
-dependencies = [
- "llama-rs-cuda",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-dialog",
- "tauri-plugin-single-instance",
-]
 
 [[package]]
 name = "lock_api"

@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = $PSScriptRoot
 $modelsDir = Join-Path $repoRoot "models"
-$exePath = Join-Path $repoRoot "target\release\llama-rs-cuda.exe"
+$exePath = Join-Path $repoRoot "target\release\ferrollama.exe"
 
 if (-not (Test-Path $modelsDir)) {
     Write-Error "Models directory not found: $modelsDir"
@@ -82,7 +82,7 @@ if ($needsBuild) {
     if ($hasNvcc) {
         $buildArgs += @("--features", "cuda")
     }
-    Write-Host "Setting up llama-rs-cuda.exe: cargo $($buildArgs -join ' ')" -ForegroundColor Cyan
+    Write-Host "Setting up ferrollama.exe: cargo $($buildArgs -join ' ')" -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
         & cargo @buildArgs

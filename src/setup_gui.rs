@@ -47,7 +47,7 @@ if ([string]::IsNullOrWhiteSpace($defaultModel)) {
 }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'llama-rs-cuda Setup'
+$form.Text = 'FerroLlama Setup'
 $form.Size = New-Object System.Drawing.Size(560, 360)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'

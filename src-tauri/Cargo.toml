@@ -1,18 +1,18 @@
 [package]
-name = "llama-rs-cuda-desktop"
+name = "ferrollama-desktop"
 version = "0.1.0"
 edition = "2021"
-description = "Tauri v2 desktop application for llama-rs-cuda"
+description = "Tauri v2 desktop application for FerroLlama"
 
 [features]
 default = []
-cuda = ["llama-rs-cuda/cuda"]
+cuda = ["ferrollama/cuda"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-llama-rs-cuda = { path = ".." }
+ferrollama = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }

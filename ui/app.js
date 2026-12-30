@@ -5,6 +5,8 @@ const $ = (id) => document.getElementById(id);
 
 let currentSettings = null;
 let currentStatus = null;
+let lastLogsText = "";
+let isStreamingChat = false;
 const chatHistory = [];
 
 function switchView(name) {
@@ -56,6 +58,7 @@ async function refreshPreflight() {
 }
 
 async function refreshStatusAndLogs() {
+  if (isStreamingChat) return;
   const [st, logs] = await Promise.all([invoke("get_status"), invoke("get_logs")]);
   currentStatus = st;
 
@@ -65,7 +68,9 @@ async function refreshStatusAndLogs() {
   $("cardStatus").textContent = running ? `Running (:${st.port})` : "Stopped";
   $("cardBackend").textContent = st.backend || "—";
   $("cardGpuLayers").textContent = st.layers
-    ? `${st.gpu_layers}/${st.layers}${st.output_gpu ? " + LM Head" : ""}`
+    ? `${st.gpu_layers}/${st.layers}${st.output_gpu ? " + LM Head" : ""}${
+        st.gpu_name && st.vram_total_mb ? `\n${st.vram_used_mb} / ${st.vram_total_mb} MB VRAM` : ""
+      }`
     : "—";
   $("cardEndpoints").textContent = running
     ? `http://127.0.0.1:${st.port}/v1/chat/completions\nhttp://127.0.0.1:${st.port}/mcp`
@@ -85,9 +90,13 @@ async function refreshStatusAndLogs() {
     $("dashError").classList.add("hidden");
   }
 
-  const box = $("logsBox");
-  box.textContent = logs.join("\n");
-  box.scrollTop = box.scrollHeight;
+  const joinedLogs = logs.join("\n");
+  if (joinedLogs !== lastLogsText) {
+    lastLogsText = joinedLogs;
+    const box = $("logsBox");
+    box.textContent = joinedLogs;
+    box.scrollTop = box.scrollHeight;
+  }
 }
 
 async function loadSettingsIntoForm() {
@@ -305,6 +314,7 @@ async function sendTestChat() {
   const botEl = appendChat("bot", "...");
   chatHistory.push({ role: "user", content: text });
 
+  isStreamingChat = true;
   try {
     const res = await fetch(`http://127.0.0.1:${currentStatus.port}/v1/chat/completions`, {
       method: "POST",
@@ -320,8 +330,20 @@ async function sendTestChat() {
     botEl.textContent = "";
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
+    const container = $("chatMessages");
     let buf = "";
     let full = "";
+    let rafPending = false;
+    const scheduleRender = () => {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        botEl.textContent = full;
+        container.scrollTop = container.scrollHeight;
+      });
+    };
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -335,15 +357,21 @@ async function sendTestChat() {
         if (data === "[DONE]") continue;
         try {
           const chunk = JSON.parse(data);
-          full += chunk.choices?.[0]?.delta?.content || "";
-          botEl.textContent = full;
-          $("chatMessages").scrollTop = $("chatMessages").scrollHeight;
+          const delta = chunk.choices?.[0]?.delta?.content;
+          if (delta) {
+            full += delta;
+            scheduleRender();
+          }
         } catch {}
       }
     }
+    botEl.textContent = full;
+    container.scrollTop = container.scrollHeight;
     chatHistory.push({ role: "assistant", content: full });
   } catch (err) {
     botEl.textContent = `Error: ${err.message}`;
+  } finally {
+    isStreamingChat = false;
   }
 }
 

@@ -3,7 +3,7 @@ members = [".", "src-tauri"]
 resolver = "2"
 
 [package]
-name = "llama-rs-cuda"
+name = "ferrollama"
 version = "0.1.0"
 edition = "2021"
 description = "Focused zero-dependency Rust + CUDA CLI inference engine for GGUF decoder-only transformers"

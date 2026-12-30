@@ -16,6 +16,12 @@ extern "C" {
     pub fn cuda_matvec_bf16_f32(w: *const c_void, x: *const f32, y: *mut f32, rows: i32, cols: i32, stream: *mut c_void);
     pub fn cuda_matvec_q4_k_f32(w: *const c_void, x: *const f32, y: *mut f32, rows: i32, cols: i32, stream: *mut c_void);
     pub fn cuda_matvec_q6_k_f32(w: *const c_void, x: *const f32, y: *mut f32, rows: i32, cols: i32, stream: *mut c_void);
+    pub fn cuda_rmsnorm_f32(x: *const f32, w: *const f32, out: *mut f32, n: i32, eps: f32, stream: *mut c_void);
+    pub fn cuda_rope_f32(vec: *mut f32, n_heads: i32, head_dim: i32, pos: i32, freq_base: f32, stream: *mut c_void);
+    pub fn cuda_silu_mul_f32(gate: *mut f32, up: *const f32, n: i32, stream: *mut c_void);
+    pub fn cuda_add_residual_f32(dst: *mut f32, src: *const f32, n: i32, stream: *mut c_void);
+    pub fn cuda_kv_cache_update_f16(k_cache: *mut c_void, v_cache: *mut c_void, k: *const f32, v: *const f32, pos: i32, kv_dim: i32, stream: *mut c_void);
+    pub fn cuda_flash_decode_gqa_f32(q: *const f32, k_cache: *const c_void, v_cache: *const c_void, out: *mut f32, seq_len: i32, n_head: i32, n_head_kv: i32, head_dim: i32, stream: *mut c_void);
     pub fn cuda_alloc_and_copy(host_ptr: *const c_void, bytes: usize) -> *mut c_void;
     pub fn cuda_free_ptr(dev_ptr: *mut c_void);
     pub fn cuda_copy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -94,6 +100,46 @@ impl GpuBuffer {
             None
         } else {
             Some(Self { ptr })
+        }
+    }
+
+    pub fn zeros(bytes: usize) -> Option<Self> {
+        let ptr = unsafe { cuda_alloc_and_copy(ptr::null(), bytes.max(16)) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn from_f32(data: &[f32]) -> Option<Self> {
+        let ptr = unsafe {
+            cuda_alloc_and_copy(data.as_ptr() as *const c_void, data.len() * std::mem::size_of::<f32>())
+        };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn upload_f32(&self, data: &[f32]) -> bool {
+        unsafe {
+            cuda_copy_h2d(
+                self.ptr,
+                data.as_ptr() as *const c_void,
+                data.len() * std::mem::size_of::<f32>(),
+            ) == 0
+        }
+    }
+
+    pub fn download_f32(&self, dst: &mut [f32]) -> bool {
+        unsafe {
+            cuda_copy_d2h(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr,
+                dst.len() * std::mem::size_of::<f32>(),
+            ) == 0
         }
     }
 }
@@ -205,6 +251,118 @@ impl CudaContext {
             cuda_copy_d2h(y.as_mut_ptr() as *mut c_void, s.d_y, y_bytes) == 0
         }
     }
+
+    pub fn rmsnorm_gpu(&self, x: &GpuBuffer, w: &GpuBuffer, out: &GpuBuffer, n: usize, eps: f32) {
+        unsafe {
+            cuda_rmsnorm_f32(
+                x.ptr as *const f32,
+                w.ptr as *const f32,
+                out.ptr as *mut f32,
+                n as i32,
+                eps,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    pub fn matvec_gpu(
+        &self,
+        w: &GpuBuffer,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        x: &GpuBuffer,
+        y: &GpuBuffer,
+    ) {
+        let dx = x.ptr as *const f32;
+        let dy = y.ptr as *mut f32;
+        let r = rows as i32;
+        let c = cols as i32;
+        unsafe {
+            match ty {
+                GgmlType::F32 => cuda_matvec_f32_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+                GgmlType::F16 => cuda_matvec_f16_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+                GgmlType::BF16 => cuda_matvec_bf16_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+                GgmlType::Q4_0 => cuda_matvec_q4_0_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+                GgmlType::Q8_0 => cuda_matvec_q8_0_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+                GgmlType::Q4K => cuda_matvec_q4_k_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+                GgmlType::Q6K => cuda_matvec_q6_k_f32(w.ptr, dx, dy, r, c, ptr::null_mut()),
+            }
+        }
+    }
+
+    pub fn rope_gpu(&self, vec: &GpuBuffer, n_heads: usize, head_dim: usize, pos: usize, freq_base: f32) {
+        unsafe {
+            cuda_rope_f32(
+                vec.ptr as *mut f32,
+                n_heads as i32,
+                head_dim as i32,
+                pos as i32,
+                freq_base,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    pub fn kv_update_gpu(
+        &self,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        k: &GpuBuffer,
+        v: &GpuBuffer,
+        pos: usize,
+        kv_dim: usize,
+    ) {
+        unsafe {
+            cuda_kv_cache_update_f16(
+                k_cache.ptr,
+                v_cache.ptr,
+                k.ptr as *const f32,
+                v.ptr as *const f32,
+                pos as i32,
+                kv_dim as i32,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    pub fn flash_decode_gqa_gpu(
+        &self,
+        q: &GpuBuffer,
+        k_cache: &GpuBuffer,
+        v_cache: &GpuBuffer,
+        out: &GpuBuffer,
+        seq_len: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+    ) {
+        unsafe {
+            cuda_flash_decode_gqa_f32(
+                q.ptr as *const f32,
+                k_cache.ptr,
+                v_cache.ptr,
+                out.ptr as *mut f32,
+                seq_len as i32,
+                n_head as i32,
+                n_head_kv as i32,
+                head_dim as i32,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    pub fn silu_mul_gpu(&self, gate: &GpuBuffer, up: &GpuBuffer, n: usize) {
+        unsafe {
+            cuda_silu_mul_f32(gate.ptr as *mut f32, up.ptr as *const f32, n as i32, ptr::null_mut());
+        }
+    }
+
+    pub fn add_residual_gpu(&self, dst: &GpuBuffer, src: &GpuBuffer, n: usize) {
+        unsafe {
+            cuda_add_residual_f32(dst.ptr as *mut f32, src.ptr as *const f32, n as i32, ptr::null_mut());
+        }
+    }
 }
 
 #[cfg(not(has_cuda))]
@@ -214,6 +372,18 @@ pub struct GpuBuffer;
 impl GpuBuffer {
     pub fn from_host(_data: &[u8]) -> Option<Self> {
         None
+    }
+    pub fn zeros(_bytes: usize) -> Option<Self> {
+        None
+    }
+    pub fn from_f32(_data: &[f32]) -> Option<Self> {
+        None
+    }
+    pub fn upload_f32(&self, _data: &[f32]) -> bool {
+        false
+    }
+    pub fn download_f32(&self, _dst: &mut [f32]) -> bool {
+        false
     }
 }
 
@@ -237,4 +407,11 @@ impl CudaContext {
     ) -> bool {
         false
     }
+    pub fn rmsnorm_gpu(&self, _x: &GpuBuffer, _w: &GpuBuffer, _out: &GpuBuffer, _n: usize, _eps: f32) {}
+    pub fn matvec_gpu(&self, _w: &GpuBuffer, _ty: GgmlType, _rows: usize, _cols: usize, _x: &GpuBuffer, _y: &GpuBuffer) {}
+    pub fn rope_gpu(&self, _vec: &GpuBuffer, _n_heads: usize, _head_dim: usize, _pos: usize, _freq_base: f32) {}
+    pub fn kv_update_gpu(&self, _kc: &GpuBuffer, _vc: &GpuBuffer, _k: &GpuBuffer, _v: &GpuBuffer, _pos: usize, _kv_dim: usize) {}
+    pub fn flash_decode_gqa_gpu(&self, _q: &GpuBuffer, _kc: &GpuBuffer, _vc: &GpuBuffer, _out: &GpuBuffer, _sl: usize, _nh: usize, _nhkv: usize, _hd: usize) {}
+    pub fn silu_mul_gpu(&self, _gate: &GpuBuffer, _up: &GpuBuffer, _n: usize) {}
+    pub fn add_residual_gpu(&self, _dst: &GpuBuffer, _src: &GpuBuffer, _n: usize) {}
 }

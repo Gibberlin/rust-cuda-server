@@ -2,13 +2,15 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use llama_rs_cuda::backend::cpu_avx2::CpuAvx2Backend;
-use llama_rs_cuda::backend::Backend;
-use llama_rs_cuda::gguf::GgufFile;
-use llama_rs_cuda::model::Transformer;
-use llama_rs_cuda::server::{self, ServerConfig};
-use llama_rs_cuda::tokenizer::Tokenizer;
+use ferrollama::backend::cpu_avx2::CpuAvx2Backend;
+use ferrollama::backend::cuda::query_cuda_device;
+use ferrollama::backend::Backend;
+use ferrollama::gguf::GgufFile;
+use ferrollama::model::Transformer;
+use ferrollama::server::{self, ServerConfig};
+use ferrollama::tokenizer::Tokenizer;
 use serde::Serialize;
 
 use crate::config::AppSettings;
@@ -31,6 +33,9 @@ pub struct ServerStatus {
     pub gpu_layers: usize,
     pub output_gpu: bool,
     pub backend: String,
+    pub gpu_name: Option<String>,
+    pub vram_used_mb: usize,
+    pub vram_total_mb: usize,
     pub last_error: Option<String>,
 }
 
@@ -44,6 +49,7 @@ pub struct ServerManager {
     inner: Arc<Mutex<Option<RunningServer>>>,
     status: Arc<Mutex<ServerStatus>>,
     logs: Arc<Mutex<VecDeque<String>>>,
+    vram_cache: Arc<Mutex<(Instant, Option<(String, usize, usize)>)>>,
 }
 
 impl ServerManager {
@@ -52,6 +58,10 @@ impl ServerManager {
             inner: Arc::new(Mutex::new(None)),
             status: Arc::new(Mutex::new(ServerStatus::default())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
+            vram_cache: Arc::new(Mutex::new((
+                Instant::now() - Duration::from_secs(60),
+                None,
+            ))),
         }
     }
 
@@ -68,7 +78,24 @@ impl ServerManager {
     }
 
     pub fn get_status(&self) -> ServerStatus {
-        self.status.lock().unwrap().clone()
+        let mut st = self.status.lock().unwrap().clone();
+        let mut cache = self.vram_cache.lock().unwrap();
+        if cache.0.elapsed() >= Duration::from_secs(5) {
+            cache.1 = query_cuda_device().map(|g| {
+                (
+                    g.name,
+                    g.total_vram_mb.saturating_sub(g.free_vram_mb),
+                    g.total_vram_mb,
+                )
+            });
+            cache.0 = Instant::now();
+        }
+        if let Some((ref name, used, total)) = cache.1 {
+            st.gpu_name = Some(name.clone());
+            st.vram_used_mb = used;
+            st.vram_total_mb = total;
+        }
+        st
     }
 
     pub fn start_with_choice(
@@ -190,6 +217,9 @@ impl ServerManager {
                 gpu_layers: model.gpu_layers_loaded,
                 output_gpu: model.output.gpu.is_some(),
                 backend: backend_label,
+                gpu_name: None,
+                vram_used_mb: 0,
+                vram_total_mb: 0,
                 last_error: None,
             };
             *status_bg.lock().unwrap() = initial_status.clone();

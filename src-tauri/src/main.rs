@@ -149,7 +149,7 @@ fn main() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("llama-rs-cuda")
+                .tooltip("FerroLlama")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => {
                         show_main_window(app);
@@ -240,5 +240,5 @@ fn main() {
             get_logs
         ])
         .run(tauri::generate_context!())
-        .expect("error while running llama-rs-cuda desktop");
+        .expect("error while running FerroLlama desktop");
 }

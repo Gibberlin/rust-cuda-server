@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use llama_rs_cuda::backend::cpu_avx2::CpuAvx2Backend;
-use llama_rs_cuda::backend::cuda::{is_cuda_compiled, query_cuda_device};
-use llama_rs_cuda::backend::Backend;
-use llama_rs_cuda::gguf::GgufFile;
+use ferrollama::backend::cpu_avx2::CpuAvx2Backend;
+use ferrollama::backend::cuda::{is_cuda_compiled, query_cuda_device};
+use ferrollama::backend::Backend;
+use ferrollama::gguf::GgufFile;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]

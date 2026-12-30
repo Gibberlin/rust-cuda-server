@@ -2,8 +2,8 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use llama_rs_cuda::backend::cuda::query_cuda_device;
-use llama_rs_cuda::sampler::SamplerConfig;
+use ferrollama::backend::cuda::query_cuda_device;
+use ferrollama::sampler::SamplerConfig;
 use serde::{Deserialize, Serialize};
 
 fn default_offload_mode() -> String {
@@ -71,14 +71,23 @@ pub fn config_file_path() -> PathBuf {
     let base = env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    base.join("ferrollama").join("config.json")
+}
+
+fn legacy_config_file_path() -> PathBuf {
+    let base = env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     base.join("llama-rs-cuda").join("config.json")
 }
 
 pub fn load_settings() -> AppSettings {
     let path = config_file_path();
-    let mut settings = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')).ok())
+    let raw = fs::read_to_string(&path)
+        .or_else(|_| fs::read_to_string(legacy_config_file_path()))
+        .ok();
+    let mut settings = raw
+        .and_then(|s| serde_json::from_str::<AppSettings>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default();
     if settings.offload_mode == "gpu" && settings.n_gpu_layers == 0 && query_cuda_device().is_some() {
         settings.n_gpu_layers = 99;

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::backend::cuda::{CudaContext, GpuBuffer};
 use crate::backend::Backend;
@@ -94,6 +94,28 @@ impl KvCache {
     }
 }
 
+pub struct GpuLayerNorms {
+    pub attn_norm: GpuBuffer,
+    pub ffn_norm: GpuBuffer,
+}
+
+pub struct GpuWorkspace {
+    pub layer_norms: Vec<GpuLayerNorms>,
+    pub output_norm: GpuBuffer,
+    pub k_cache: Vec<GpuBuffer>,
+    pub v_cache: Vec<GpuBuffer>,
+    pub d_x: GpuBuffer,
+    pub d_xb: GpuBuffer,
+    pub d_q: GpuBuffer,
+    pub d_k: GpuBuffer,
+    pub d_v: GpuBuffer,
+    pub d_attn_out: GpuBuffer,
+    pub d_proj: GpuBuffer,
+    pub d_gate: GpuBuffer,
+    pub d_up: GpuBuffer,
+    pub d_logits: GpuBuffer,
+}
+
 pub struct Transformer<'a> {
     pub cfg: ModelConfig,
     pub token_embd: TensorView<'a>,
@@ -103,6 +125,7 @@ pub struct Transformer<'a> {
     pub layers: Vec<LayerWeights<'a>>,
     pub cuda: Option<CudaContext>,
     pub gpu_layers_loaded: usize,
+    pub gpu_ws: Option<Mutex<GpuWorkspace>>,
 }
 
 impl<'a> Transformer<'a> {
@@ -270,20 +293,41 @@ impl<'a> Transformer<'a> {
             });
         }
 
+        let cfg = ModelConfig {
+            arch,
+            n_layers,
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            n_vocab,
+            n_ctx,
+            rms_eps,
+            rope_freq_base,
+        };
+
+        let gpu_ws = if cuda.is_some()
+            && gpu_layers_loaded == n_layers
+            && output.gpu.is_some()
+            && cfg.arch == "llama"
+            && layers.iter().all(|l| {
+                l.on_gpu
+                    && l.bq.is_none()
+                    && l.bk.is_none()
+                    && l.bv.is_none()
+                    && l.attn_gate.is_none()
+                    && l.sliding_window.is_none()
+                    && l.rope_dim == cfg.head_dim
+                    && matches!(l.qkv, QkvProj::Separate { .. })
+            }) {
+            build_gpu_workspace(&cfg, &layers, output_norm, output_norm_info.ggml_type).map(Mutex::new)
+        } else {
+            None
+        };
+
         Ok(Self {
-            cfg: ModelConfig {
-                arch,
-                n_layers,
-                n_embd,
-                n_ff,
-                n_head,
-                n_head_kv,
-                head_dim,
-                n_vocab,
-                n_ctx,
-                rms_eps,
-                rope_freq_base,
-            },
+            cfg,
             token_embd,
             output_norm,
             output_norm_ty: output_norm_info.ggml_type,
@@ -291,16 +335,39 @@ impl<'a> Transformer<'a> {
             layers,
             cuda,
             gpu_layers_loaded,
+            gpu_ws,
         })
     }
 
+    pub fn uses_gpu_workspace(&self) -> bool {
+        self.gpu_ws.is_some()
+    }
+
     pub fn forward_token(&self, backend: &dyn Backend, kv: &mut KvCache, token: u32, pos: usize) -> Vec<f32> {
+        self.forward_token_with_logits(backend, kv, token, pos, true)
+    }
+
+    pub fn forward_token_with_logits(
+        &self,
+        backend: &dyn Backend,
+        kv: &mut KvCache,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Vec<f32> {
         let d = self.cfg.n_embd;
         let q_dim = self.cfg.n_head * self.cfg.head_dim;
         let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
 
         let mut x = vec![0.0f32; d];
         embed_row(&self.token_embd, token as usize, &mut x);
+
+        if let (Some(cuda), Some(ws_mutex)) = (&self.cuda, &self.gpu_ws) {
+            let ws = ws_mutex.lock().unwrap();
+            if let Some(logits) = self.forward_token_gpu(cuda, &ws, &x, pos, need_logits) {
+                return logits;
+            }
+        }
 
         let mut xb = vec![0.0f32; d];
         let mut qkv_buf = vec![0.0f32; q_dim + 2 * kv_dim];
@@ -393,6 +460,9 @@ impl<'a> Transformer<'a> {
             backend.add_inplace(&mut x, &proj);
         }
 
+        if !need_logits {
+            return Vec::new();
+        }
         read_f32_slice(self.output_norm, self.output_norm_ty, &mut norm_w);
         backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
 
@@ -400,6 +470,157 @@ impl<'a> Transformer<'a> {
         matvec_dispatch(cuda_ref, backend, &self.output, &xb, &mut logits);
         logits
     }
+
+    fn forward_token_gpu(
+        &self,
+        cuda: &CudaContext,
+        ws: &GpuWorkspace,
+        x_host: &[f32],
+        pos: usize,
+        need_logits: bool,
+    ) -> Option<Vec<f32>> {
+        if !ws.d_x.upload_f32(x_host) {
+            return None;
+        }
+        let d = self.cfg.n_embd;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let eps = self.cfg.rms_eps;
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            let norms = &ws.layer_norms[l];
+            cuda.rmsnorm_gpu(&ws.d_x, &norms.attn_norm, &ws.d_xb, d, eps);
+
+            if let QkvProj::Separate { wq, wk, wv } = &layer.qkv {
+                cuda.matvec_gpu(wq.gpu.as_ref()?, wq.ty, wq.rows, wq.cols, &ws.d_xb, &ws.d_q);
+                cuda.matvec_gpu(wk.gpu.as_ref()?, wk.ty, wk.rows, wk.cols, &ws.d_xb, &ws.d_k);
+                cuda.matvec_gpu(wv.gpu.as_ref()?, wv.ty, wv.rows, wv.cols, &ws.d_xb, &ws.d_v);
+            } else {
+                return None;
+            }
+
+            cuda.rope_gpu(&ws.d_q, self.cfg.n_head, self.cfg.head_dim, pos, layer.rope_freq_base);
+            cuda.rope_gpu(&ws.d_k, self.cfg.n_head_kv, self.cfg.head_dim, pos, layer.rope_freq_base);
+            cuda.kv_update_gpu(&ws.k_cache[l], &ws.v_cache[l], &ws.d_k, &ws.d_v, pos, kv_dim);
+            cuda.flash_decode_gqa_gpu(
+                &ws.d_q,
+                &ws.k_cache[l],
+                &ws.v_cache[l],
+                &ws.d_attn_out,
+                pos + 1,
+                self.cfg.n_head,
+                self.cfg.n_head_kv,
+                self.cfg.head_dim,
+            );
+
+            cuda.matvec_gpu(
+                layer.wo.gpu.as_ref()?,
+                layer.wo.ty,
+                layer.wo.rows,
+                layer.wo.cols,
+                &ws.d_attn_out,
+                &ws.d_proj,
+            );
+            cuda.add_residual_gpu(&ws.d_x, &ws.d_proj, d);
+
+            cuda.rmsnorm_gpu(&ws.d_x, &norms.ffn_norm, &ws.d_xb, d, eps);
+            cuda.matvec_gpu(
+                layer.w_gate.gpu.as_ref()?,
+                layer.w_gate.ty,
+                layer.w_gate.rows,
+                layer.w_gate.cols,
+                &ws.d_xb,
+                &ws.d_gate,
+            );
+            cuda.matvec_gpu(
+                layer.w_up.gpu.as_ref()?,
+                layer.w_up.ty,
+                layer.w_up.rows,
+                layer.w_up.cols,
+                &ws.d_xb,
+                &ws.d_up,
+            );
+            cuda.silu_mul_gpu(&ws.d_gate, &ws.d_up, self.cfg.n_ff);
+            cuda.matvec_gpu(
+                layer.w_down.gpu.as_ref()?,
+                layer.w_down.ty,
+                layer.w_down.rows,
+                layer.w_down.cols,
+                &ws.d_gate,
+                &ws.d_proj,
+            );
+            cuda.add_residual_gpu(&ws.d_x, &ws.d_proj, d);
+        }
+
+        if !need_logits {
+            let _ = q_dim;
+            return Some(Vec::new());
+        }
+
+        cuda.rmsnorm_gpu(&ws.d_x, &ws.output_norm, &ws.d_xb, d, eps);
+        cuda.matvec_gpu(
+            self.output.gpu.as_ref()?,
+            self.output.ty,
+            self.output.rows,
+            self.output.cols,
+            &ws.d_xb,
+            &ws.d_logits,
+        );
+
+        let mut logits = vec![0.0f32; self.cfg.n_vocab];
+        if !ws.d_logits.download_f32(&mut logits) {
+            return None;
+        }
+        let _ = q_dim;
+        Some(logits)
+    }
+}
+
+fn build_gpu_workspace(
+    cfg: &ModelConfig,
+    layers: &[LayerWeights<'_>],
+    output_norm: &[u8],
+    output_norm_ty: GgmlType,
+) -> Option<GpuWorkspace> {
+    let d = cfg.n_embd;
+    let q_dim = cfg.n_head * cfg.head_dim;
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let mut tmp = vec![0.0f32; d];
+
+    let mut layer_norms = Vec::with_capacity(layers.len());
+    let mut k_cache = Vec::with_capacity(layers.len());
+    let mut v_cache = Vec::with_capacity(layers.len());
+    let kv_bytes = cfg.n_ctx * kv_dim * 2;
+
+    for layer in layers {
+        read_f32_slice(layer.attn_norm, layer.attn_norm_ty, &mut tmp);
+        let attn_norm = GpuBuffer::from_f32(&tmp)?;
+        read_f32_slice(layer.ffn_norm, layer.ffn_norm_ty, &mut tmp);
+        let ffn_norm = GpuBuffer::from_f32(&tmp)?;
+        layer_norms.push(GpuLayerNorms { attn_norm, ffn_norm });
+        k_cache.push(GpuBuffer::zeros(kv_bytes)?);
+        v_cache.push(GpuBuffer::zeros(kv_bytes)?);
+    }
+
+    read_f32_slice(output_norm, output_norm_ty, &mut tmp);
+    let output_norm_gpu = GpuBuffer::from_f32(&tmp)?;
+
+    Some(GpuWorkspace {
+        layer_norms,
+        output_norm: output_norm_gpu,
+        k_cache,
+        v_cache,
+        d_x: GpuBuffer::zeros(d * 4)?,
+        d_xb: GpuBuffer::zeros(d * 4)?,
+        d_q: GpuBuffer::zeros(q_dim * 4)?,
+        d_k: GpuBuffer::zeros(kv_dim * 4)?,
+        d_v: GpuBuffer::zeros(kv_dim * 4)?,
+        d_attn_out: GpuBuffer::zeros(q_dim * 4)?,
+        d_proj: GpuBuffer::zeros(d * 4)?,
+        d_gate: GpuBuffer::zeros(cfg.n_ff * 4)?,
+        d_up: GpuBuffer::zeros(cfg.n_ff * 4)?,
+        d_logits: GpuBuffer::zeros(cfg.n_vocab * 4)?,
+    })
 }
 
 fn matvec_dispatch(

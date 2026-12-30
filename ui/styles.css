@@ -4,7 +4,7 @@
   --panel-alt: #1b2028;
   --border: #252c37;
   --text: #ffffff;
-  --muted: #9ca2ae;
+  --muted: #9ca3af;
   --accent: #d9532e;
   --accent-hover: #c44522;
   --ok: #22c55e;
@@ -43,12 +43,10 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
 }
 .brand-logo {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
+  height: 32px;
+  width: auto;
   display: block;
 }
 .brand-title {
