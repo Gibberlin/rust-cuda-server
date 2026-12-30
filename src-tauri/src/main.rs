@@ -1,12 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[cfg(windows)]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 mod config;
 mod preflight;
 mod server_manager;
 
 use config::{load_settings, save_settings, AppSettings};
-use preflight::{run_preflight_checks, validate_model, ModelValidationInfo, PreflightReport};
-use server_manager::{ServerManager, ServerStatus};
+use preflight::{
+    estimate_model_vram_fit, run_preflight_checks, validate_model, ModelValidationInfo,
+    PreflightReport, VramFitReport,
+};
+use server_manager::{ServerManager, ServerStatus, StartServerOutcome};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
@@ -62,9 +73,19 @@ fn pick_model_file(app: tauri::AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-fn start_server(state: State<AppState>) -> Result<ServerStatus, String> {
+fn check_vram_fit(path: String) -> Result<VramFitReport, String> {
+    estimate_model_vram_fit(&path)
+}
+
+#[tauri::command]
+fn start_server(
+    state: State<AppState>,
+    offload_choice: Option<String>,
+) -> Result<StartServerOutcome, String> {
     let settings = load_settings();
-    state.server.start(&settings)
+    state
+        .server
+        .start_with_choice(&settings, offload_choice.as_deref())
 }
 
 #[tauri::command]
@@ -74,9 +95,14 @@ fn stop_server(state: State<AppState>) -> ServerStatus {
 }
 
 #[tauri::command]
-fn restart_server(state: State<AppState>) -> Result<ServerStatus, String> {
+fn restart_server(
+    state: State<AppState>,
+    offload_choice: Option<String>,
+) -> Result<StartServerOutcome, String> {
     let settings = load_settings();
-    state.server.start(&settings)
+    state
+        .server
+        .start_with_choice(&settings, offload_choice.as_deref())
 }
 
 #[tauri::command]
@@ -139,7 +165,12 @@ fn main() {
                             st.server.stop();
                         } else {
                             let cfg = load_settings();
-                            let _ = st.server.start(&cfg);
+                            if let Ok(StartServerOutcome::NeedsOffload { vram }) =
+                                st.server.start_with_choice(&cfg, None)
+                            {
+                                show_main_window(app);
+                                let _ = app.emit("vram-offload-needed", vram);
+                            }
                         }
                     }
                     "quit" => {
@@ -170,8 +201,13 @@ fn main() {
                 let report = run_preflight_checks(2.0, Some(&settings.model_path));
                 if report.all_required_passed {
                     let mgr = server_mgr.clone();
+                    let handle = app.handle().clone();
                     std::thread::spawn(move || {
-                        let _ = mgr.start(&settings);
+                        if let Ok(StartServerOutcome::NeedsOffload { vram }) =
+                            mgr.start_with_choice(&settings, None)
+                        {
+                            let _ = handle.emit("vram-offload-needed", vram);
+                        }
                     });
                 }
             }
@@ -193,6 +229,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             run_preflight,
             check_model,
+            check_vram_fit,
             get_settings,
             save_app_settings,
             pick_model_file,

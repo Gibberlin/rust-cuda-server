@@ -96,6 +96,7 @@ async function loadSettingsIntoForm() {
   $("setModelPath").value = s.model_path || "";
   $("setPort").value = s.port;
   $("setCtx").value = s.n_ctx;
+  $("setOffloadMode").value = s.offload_mode || "gpu";
   $("setNgl").value = s.n_gpu_layers;
   $("setAutoStart").checked = s.auto_start_server;
   $("setMinTray").checked = s.minimize_to_tray;
@@ -126,11 +127,16 @@ async function validateModelField(path) {
 }
 
 function collectSettingsFromForm() {
+  const mode = $("setOffloadMode").value || "gpu";
+  let ngl = Number($("setNgl").value);
+  if (mode === "cpu") ngl = 0;
+  else if (mode === "gpu" && (!ngl || ngl <= 0)) ngl = 99;
   return {
     model_path: $("setModelPath").value.trim(),
     port: Number($("setPort").value) || 8080,
     auto_start_server: $("setAutoStart").checked,
-    n_gpu_layers: Number($("setNgl").value) || 0,
+    offload_mode: mode,
+    n_gpu_layers: ngl,
     n_ctx: Number($("setCtx").value) || 2048,
     max_tokens: Number($("setMaxTokens").value) || 256,
     temp: Number($("setTemp").value),
@@ -161,6 +167,72 @@ $("btnBrowseModel").addEventListener("click", async () => {
 });
 
 $("setModelPath").addEventListener("change", (e) => validateModelField(e.target.value));
+$("setOffloadMode").addEventListener("change", (e) => {
+  if (e.target.value === "cpu") {
+    $("setNgl").value = 0;
+  } else if (e.target.value === "gpu" && Number($("setNgl").value) === 0) {
+    $("setNgl").value = 99;
+  }
+});
+
+function showVramModal(vram) {
+  $("vramModalStats").innerHTML = `
+    <div><strong>Dedicated GPU:</strong> ${vram.gpu_name}</div>
+    <div><strong>Free VRAM:</strong> ${vram.vram_free_mb} MB / ${vram.vram_total_mb} MB</div>
+    <div><strong>Model VRAM Needed:</strong> ~${vram.model_vram_mb} MB (${vram.total_layers} layers)</div>
+    <div><strong>Max GPU Fit:</strong> ${vram.fit_layers} / ${vram.total_layers} layers on GPU (~${vram.offload_to_ram_mb} MB to System RAM/CPU)</div>
+  `;
+  $("btnOffloadHybrid").disabled = vram.fit_layers <= 0;
+  $("btnOffloadHybrid").textContent =
+    vram.fit_layers > 0
+      ? `Offload Excess to RAM / CPU (${vram.fit_layers}/${vram.total_layers} on GPU)`
+      : "Hybrid Offload Unavailable (0 layers fit in VRAM)";
+  $("vramModal").classList.remove("hidden");
+}
+
+function hideVramModal() {
+  $("vramModal").classList.add("hidden");
+}
+
+async function startOrRestartWithChoice(cmd, offloadChoice = null) {
+  const res = await invoke(cmd, { offloadChoice });
+  if (res && res.kind === "NeedsOffload") {
+    showVramModal(res.vram);
+    return false;
+  }
+  return true;
+}
+
+$("btnOffloadHybrid").addEventListener("click", async () => {
+  hideVramModal();
+  try {
+    $("btnStart").disabled = true;
+    await startOrRestartWithChoice("start_server", "hybrid");
+    await refreshStatusAndLogs();
+  } catch (err) {
+    $("dashError").textContent = String(err);
+    $("dashError").classList.remove("hidden");
+    $("btnStart").disabled = false;
+  }
+});
+
+$("btnOffloadCpu").addEventListener("click", async () => {
+  hideVramModal();
+  try {
+    $("btnStart").disabled = true;
+    await startOrRestartWithChoice("start_server", "cpu");
+    await refreshStatusAndLogs();
+  } catch (err) {
+    $("dashError").textContent = String(err);
+    $("dashError").classList.remove("hidden");
+    $("btnStart").disabled = false;
+  }
+});
+
+$("btnOffloadCancel").addEventListener("click", () => {
+  hideVramModal();
+  $("btnStart").disabled = false;
+});
 
 $("btnSaveSettings").addEventListener("click", async () => {
   try {
@@ -176,10 +248,13 @@ $("btnSaveSettings").addEventListener("click", async () => {
 $("btnSaveRestart").addEventListener("click", async () => {
   try {
     currentSettings = await invoke("save_app_settings", { settings: collectSettingsFromForm() });
-    await invoke("restart_server");
-    showSettingsAlert("Settings saved and server restarted.", true);
+    const started = await startOrRestartWithChoice("restart_server");
+    showSettingsAlert(
+      started ? "Settings saved and server restarted." : "Settings saved. Choose VRAM offload option to start.",
+      true
+    );
     await refreshStatusAndLogs();
-    switchView("dashboard");
+    if (started) switchView("dashboard");
   } catch (err) {
     showSettingsAlert(String(err), false);
   }
@@ -188,8 +263,9 @@ $("btnSaveRestart").addEventListener("click", async () => {
 $("btnStart").addEventListener("click", async () => {
   try {
     $("btnStart").disabled = true;
-    await invoke("start_server");
+    const started = await startOrRestartWithChoice("start_server");
     await refreshStatusAndLogs();
+    if (!started) $("btnStart").disabled = false;
   } catch (err) {
     $("dashError").textContent = String(err);
     $("dashError").classList.remove("hidden");
@@ -203,7 +279,7 @@ $("btnStop").addEventListener("click", async () => {
 });
 
 $("btnRestart").addEventListener("click", async () => {
-  await invoke("restart_server");
+  await startOrRestartWithChoice("restart_server");
   await refreshStatusAndLogs();
 });
 
@@ -287,5 +363,6 @@ $("btnClearChat").addEventListener("click", () => {
   setInterval(refreshStatusAndLogs, 1500);
   if (listen) {
     listen("navigate", (e) => switchView(e.payload));
+    listen("vram-offload-needed", (e) => showVramModal(e.payload));
   }
 })();

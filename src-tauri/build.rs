@@ -9,7 +9,7 @@ fn main() {
     let resources_dir = manifest_dir.join("resources");
     let _ = fs::create_dir_all(&resources_dir);
 
-    if env::var_os("CARGO_FEATURE_CUDA").is_some() {
+    if env::var_os("CARGO_FEATURE_CUDA").is_some() || env::var_os("CUDA_PATH").is_some() {
         if let Ok(cuda_path) = env::var("CUDA_PATH") {
             let cuda_root = PathBuf::from(cuda_path);
             for sub in ["bin", "bin/x64"] {

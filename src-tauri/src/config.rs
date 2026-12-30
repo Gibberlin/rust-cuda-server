@@ -6,12 +6,18 @@ use llama_rs_cuda::backend::cuda::query_cuda_device;
 use llama_rs_cuda::sampler::SamplerConfig;
 use serde::{Deserialize, Serialize};
 
+fn default_offload_mode() -> String {
+    "gpu".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub model_path: String,
     pub port: u16,
     pub auto_start_server: bool,
+    #[serde(default = "default_offload_mode")]
+    pub offload_mode: String,
     pub n_gpu_layers: usize,
     pub n_ctx: usize,
     pub max_tokens: usize,
@@ -27,12 +33,12 @@ pub struct AppSettings {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        let default_ngl = if query_cuda_device().is_some() { 99 } else { 0 };
         Self {
             model_path: String::new(),
             port: 8080,
             auto_start_server: false,
-            n_gpu_layers: default_ngl,
+            offload_mode: default_offload_mode(),
+            n_gpu_layers: 99,
             n_ctx: 2048,
             max_tokens: 256,
             temp: 0.7,
@@ -70,10 +76,14 @@ pub fn config_file_path() -> PathBuf {
 
 pub fn load_settings() -> AppSettings {
     let path = config_file_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return AppSettings::default();
-    };
-    serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')).unwrap_or_default()
+    let mut settings = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default();
+    if settings.offload_mode == "gpu" && settings.n_gpu_layers == 0 && query_cuda_device().is_some() {
+        settings.n_gpu_layers = 99;
+    }
+    settings
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<(), String> {

@@ -422,6 +422,33 @@ void cuda_matvec_q6_k_f32(const void * W, const float * x, float * y, int rows, 
     k_matvec_q6_k_f32<<<blocks, warps_per_block * 32, 0, stream>>>((const uint8_t *)W, x, y, rows, cols);
 }
 
+static int select_best_cuda_device() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        return -1;
+    }
+    int best_dev = 0;
+    int best_is_discrete = -1;
+    size_t best_vram = 0;
+    for (int d = 0; d < count; ++d) {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
+        int is_discrete = (prop.integrated == 0) ? 1 : 0;
+        if (is_discrete > best_is_discrete ||
+            (is_discrete == best_is_discrete && prop.totalGlobalMem > best_vram)) {
+            best_dev = d;
+            best_is_discrete = is_discrete;
+            best_vram = prop.totalGlobalMem;
+        }
+    }
+    cudaSetDevice(best_dev);
+    return best_dev;
+}
+
+int cuda_select_best_device() {
+    return select_best_cuda_device();
+}
+
 void * cuda_alloc_and_copy(const void * host_ptr, size_t bytes) {
     void * dev = nullptr;
     if (cudaMalloc(&dev, bytes) != cudaSuccess) return nullptr;
@@ -451,8 +478,10 @@ int cuda_get_device_info(int * count_out, char * name_buf, int name_cap, size_t 
         return -1;
     }
     if (count_out) *count_out = count;
+    int dev = select_best_cuda_device();
+    if (dev < 0) dev = 0;
     cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && name_buf && name_cap > 0) {
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && name_buf && name_cap > 0) {
         int i = 0;
         for (; i < name_cap - 1 && prop.name[i] != '\0'; ++i) {
             name_buf[i] = prop.name[i];

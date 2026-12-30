@@ -12,6 +12,14 @@ use llama_rs_cuda::tokenizer::Tokenizer;
 use serde::Serialize;
 
 use crate::config::AppSettings;
+use crate::preflight::{estimate_model_vram_fit, VramFitReport};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind")]
+pub enum StartServerOutcome {
+    Started { status: ServerStatus },
+    NeedsOffload { vram: VramFitReport },
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ServerStatus {
@@ -63,7 +71,58 @@ impl ServerManager {
         self.status.lock().unwrap().clone()
     }
 
-    pub fn start(&self, settings: &AppSettings) -> Result<ServerStatus, String> {
+    pub fn start_with_choice(
+        &self,
+        settings: &AppSettings,
+        offload_choice: Option<&str>,
+    ) -> Result<StartServerOutcome, String> {
+        if settings.model_path.trim().is_empty() {
+            return Err("No GGUF model path configured. Select a model in Settings first.".into());
+        }
+
+        let effective_ngl = match offload_choice {
+            Some("cpu") => 0,
+            Some("hybrid") => {
+                let fit = estimate_model_vram_fit(&settings.model_path)?;
+                self.push_log(&format!(
+                    "Hybrid offload selected: {} / {} layers on {}, rest in System RAM/CPU",
+                    fit.fit_layers, fit.total_layers, fit.gpu_name
+                ));
+                fit.fit_layers
+            }
+            Some("force_gpu") => settings.n_gpu_layers.max(1),
+            _ => {
+                if settings.offload_mode == "cpu" {
+                    0
+                } else if settings.offload_mode == "hybrid" {
+                    settings.n_gpu_layers
+                } else {
+                    let fit = estimate_model_vram_fit(&settings.model_path)?;
+                    if fit.cuda_available && !fit.fits_completely {
+                        self.push_log(&format!(
+                            "Model needs ~{} MB VRAM, but {} only has {} MB free. Prompting user for RAM/CPU offload.",
+                            fit.model_vram_mb, fit.gpu_name, fit.vram_free_mb
+                        ));
+                        return Ok(StartServerOutcome::NeedsOffload { vram: fit });
+                    }
+                    if fit.cuda_available {
+                        settings.n_gpu_layers.max(99)
+                    } else {
+                        settings.n_gpu_layers
+                    }
+                }
+            }
+        };
+
+        let status = self.start_with_ngl(settings, effective_ngl)?;
+        Ok(StartServerOutcome::Started { status })
+    }
+
+    pub fn start_with_ngl(
+        &self,
+        settings: &AppSettings,
+        n_gpu_layers: usize,
+    ) -> Result<ServerStatus, String> {
         if settings.model_path.trim().is_empty() {
             return Err("No GGUF model path configured. Select a model in Settings first.".into());
         }
@@ -72,7 +131,6 @@ impl ServerManager {
         let model_path = settings.model_path.clone();
         let port = settings.port;
         let n_ctx = Some(settings.n_ctx);
-        let n_gpu_layers = settings.n_gpu_layers;
         let max_tokens = settings.max_tokens;
         let sampler = settings.to_sampler_config();
 

@@ -20,6 +20,7 @@ extern "C" {
     pub fn cuda_free_ptr(dev_ptr: *mut c_void);
     pub fn cuda_copy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn cuda_copy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn cuda_select_best_device() -> i32;
     pub fn cuda_get_device_info(
         count_out: *mut i32,
         name_buf: *mut c_char,
@@ -133,6 +134,9 @@ pub struct CudaContext {
 #[cfg(has_cuda)]
 impl CudaContext {
     pub fn new() -> Option<Self> {
+        if unsafe { cuda_select_best_device() } < 0 {
+            return None;
+        }
         let probe = unsafe { cuda_alloc_and_copy(ptr::null(), 256) };
         if probe.is_null() {
             return None;

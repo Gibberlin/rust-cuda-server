@@ -143,9 +143,19 @@
               </div>
             </div>
 
-            <div class="field">
-              <label for="setNgl">GPU Layers (n_gpu_layers / --ngl)</label>
-              <input id="setNgl" type="number" min="0" max="256" />
+            <div class="field-row">
+              <div class="field">
+                <label for="setOffloadMode">Compute Mode</label>
+                <select id="setOffloadMode">
+                  <option value="gpu">Dedicated GPU (Default)</option>
+                  <option value="hybrid">Hybrid (GPU + RAM/CPU)</option>
+                  <option value="cpu">System RAM / CPU Only</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="setNgl">GPU Layers (--ngl)</label>
+                <input id="setNgl" type="number" min="0" max="256" />
+              </div>
             </div>
 
             <label class="check-field">
@@ -202,6 +212,22 @@
         </form>
       </section>
     </main>
+  </div>
+
+  <!-- VRAM Offload Prompt Modal -->
+  <div id="vramModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>Model Exceeds Dedicated GPU VRAM</h3>
+      <p class="muted" id="vramModalDesc">
+        This model is too large to fit completely in your dedicated GPU's VRAM. How would you like to offload it?
+      </p>
+      <div class="modal-stats" id="vramModalStats"></div>
+      <div class="modal-actions">
+        <button id="btnOffloadHybrid" class="btn primary">Offload Excess to RAM / CPU (Hybrid)</button>
+        <button id="btnOffloadCpu" class="btn secondary">Offload Entire Model to RAM / CPU</button>
+        <button id="btnOffloadCancel" class="btn danger">Cancel</button>
+      </div>
+    </div>
   </div>
 
   <script src="app.js"></script>

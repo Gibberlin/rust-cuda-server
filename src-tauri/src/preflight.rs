@@ -36,6 +36,102 @@ pub struct ModelValidationInfo {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct VramFitReport {
+    pub fits_completely: bool,
+    pub cuda_available: bool,
+    pub gpu_name: String,
+    pub vram_total_mb: usize,
+    pub vram_free_mb: usize,
+    pub model_vram_mb: usize,
+    pub total_layers: usize,
+    pub fit_layers: usize,
+    pub offload_to_ram_mb: usize,
+}
+
+pub fn estimate_model_vram_fit(model_path: &str) -> Result<VramFitReport, String> {
+    let p = Path::new(model_path);
+    let gguf = GgufFile::open(p).map_err(|e| format!("failed to open model: {e}"))?;
+    let arch = gguf.arch().to_string();
+    let n_layers = gguf
+        .metadata
+        .get(&format!("{arch}.block_count"))
+        .and_then(|v| v.as_usize())
+        .unwrap_or(0);
+
+    let output_bytes: usize = gguf
+        .tensors
+        .get("output.weight")
+        .or_else(|| gguf.tensors.get("token_embd.weight"))
+        .map(|t| t.n_bytes)
+        .unwrap_or(0);
+
+    let mut layer_bytes = vec![0usize; n_layers];
+    for (name, info) in &gguf.tensors {
+        if let Some(rest) = name.strip_prefix("blk.") {
+            if let Some((idx_str, _)) = rest.split_once('.') {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    if idx < n_layers {
+                        layer_bytes[idx] += info.n_bytes;
+                    }
+                }
+            }
+        }
+    }
+
+    let total_layers_bytes: usize = layer_bytes.iter().sum();
+    let total_weights_bytes = total_layers_bytes + output_bytes;
+    let headroom_mb = 128usize;
+    let model_vram_mb = (total_weights_bytes / (1024 * 1024)) + headroom_mb;
+
+    let Some(gpu) = query_cuda_device() else {
+        return Ok(VramFitReport {
+            fits_completely: false,
+            cuda_available: false,
+            gpu_name: "None".into(),
+            vram_total_mb: 0,
+            vram_free_mb: 0,
+            model_vram_mb,
+            total_layers: n_layers,
+            fit_layers: 0,
+            offload_to_ram_mb: total_weights_bytes / (1024 * 1024),
+        });
+    };
+
+    let budget_bytes = gpu.free_vram_mb.saturating_sub(headroom_mb) * 1024 * 1024;
+    let fits_completely = total_weights_bytes <= budget_bytes;
+
+    let mut used = 0usize;
+    let mut fit_layers = 0usize;
+    if fits_completely {
+        fit_layers = n_layers;
+    } else {
+        for &lb in &layer_bytes {
+            if used + lb <= budget_bytes {
+                used += lb;
+                fit_layers += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let gpu_used_bytes = if fits_completely { total_weights_bytes } else { used };
+    let offload_to_ram_mb = total_weights_bytes.saturating_sub(gpu_used_bytes) / (1024 * 1024);
+
+    Ok(VramFitReport {
+        fits_completely,
+        cuda_available: true,
+        gpu_name: gpu.name,
+        vram_total_mb: gpu.total_vram_mb,
+        vram_free_mb: gpu.free_vram_mb,
+        model_vram_mb,
+        total_layers: n_layers,
+        fit_layers,
+        offload_to_ram_mb,
+    })
+}
+
 pub fn run_preflight_checks(min_disk_gb: f64, model_path: Option<&str>) -> PreflightReport {
     let mut checks = Vec::new();
     let cuda_compiled = is_cuda_compiled();
