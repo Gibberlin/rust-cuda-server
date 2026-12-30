@@ -54,22 +54,24 @@ __global__ void k_rmsnorm_f32(const float * x, const float * w, float * out, int
     }
 }
 
-// 2. Rotary Position Embedding (in-place)
-__global__ void k_rope_f32(float * vec, int n_heads, int head_dim, int pos, float freq_base) {
+// 2. Rotary Position Embedding (in-place, supports interleaved LLaMA & split-half NeoX + partial rope_dim)
+__global__ void k_rope_f32(float * vec, int n_heads, int head_dim, int rope_dim, int pos, float freq_base, int neox) {
     int h = blockIdx.x;
     int pair = threadIdx.x;
-    if (h >= n_heads || pair * 2 >= head_dim) return;
+    if (h >= n_heads || pair * 2 >= rope_dim) return;
 
-    float freq = powf(freq_base, -(float)(2 * pair) / (float)head_dim);
+    float freq = powf(freq_base, -(float)(2 * pair) / (float)rope_dim);
     float angle = (float)pos * freq;
     float c = cosf(angle);
     float s = sinf(angle);
 
-    int base = h * head_dim + pair * 2;
-    float x0 = vec[base];
-    float x1 = vec[base + 1];
-    vec[base]     = x0 * c - x1 * s;
-    vec[base + 1] = x0 * s + x1 * c;
+    int base = h * head_dim;
+    int i0 = neox ? (base + pair) : (base + pair * 2);
+    int i1 = neox ? (base + pair + rope_dim / 2) : (base + pair * 2 + 1);
+    float x0 = vec[i0];
+    float x1 = vec[i1];
+    vec[i0] = x0 * c - x1 * s;
+    vec[i1] = x0 * s + x1 * c;
 }
 
 // 3. Quantized Q4_0 Matrix-Vector Multiply (1 warp per output row)
@@ -291,6 +293,27 @@ __global__ void k_silu_mul_f32(float * gate, const float * up, int n) {
     }
 }
 
+// 6b. GeGLU/GeLU-tanh: gate[i] = gelu(gate[i]) * up[i]
+__global__ void k_gelu_mul_f32(float * gate, const float * up, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i];
+        float t = tanhf(0.7978845608f * (g + 0.044715f * g * g * g));
+        gate[i] = 0.5f * g * (1.0f + t) * up[i];
+    }
+}
+
+// 6c. Per-head Attention Sigmoid Gate: attn_out[h*hd + d] *= sigmoid(gates[h])
+__global__ void k_attn_gate_sigmoid_f32(float * attn_out, const float * gates, int n_head, int head_dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_head * head_dim;
+    if (idx < total) {
+        int h = idx / head_dim;
+        float g = 1.0f / (1.0f + expf(-gates[h]));
+        attn_out[idx] *= g;
+    }
+}
+
 // 7. Residual Add: dst[i] += src[i]
 __global__ void k_add_residual_f32(float * dst, const float * src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -315,7 +338,8 @@ __global__ void k_flash_decode_gqa_f32(
     int seq_len,
     int n_head,
     int n_head_kv,
-    int head_dim
+    int head_dim,
+    int sliding_window
 ) {
     int h = blockIdx.x;
     if (h >= n_head) return;
@@ -325,32 +349,28 @@ __global__ void k_flash_decode_gqa_f32(
     const float * qh = q + h * head_dim;
     float * oh = out + h * head_dim;
 
+    int start_t = (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0;
+
     extern __shared__ float smem[];
     float * scores = smem; // [seq_len]
     float scale = rsqrtf((float)head_dim);
 
-    float max_score = -1e30f;
-    for (int t = threadIdx.x; t < seq_len; t += blockDim.x) {
+    for (int t = start_t + threadIdx.x; t < seq_len; t += blockDim.x) {
         const __half * kh = k_cache + (size_t)t * kv_dim + kv_h * head_dim;
         float dot = 0.0f;
         for (int d = 0; d < head_dim; ++d) {
             dot += qh[d] * __half2float(kh[d]);
         }
-        dot *= scale;
-        scores[t] = dot;
-        max_score = fmaxf(max_score, dot);
+        scores[t] = dot * scale;
     }
 
-    __shared__ float s_max;
     __shared__ float s_sum;
-    // Single-thread reduction for simplicity; warp-reduce for production.
     __syncthreads();
     if (threadIdx.x == 0) {
         float m = -1e30f;
-        for (int t = 0; t < seq_len; ++t) m = fmaxf(m, scores[t]);
-        s_max = m;
+        for (int t = start_t; t < seq_len; ++t) m = fmaxf(m, scores[t]);
         float sum = 0.0f;
-        for (int t = 0; t < seq_len; ++t) {
+        for (int t = start_t; t < seq_len; ++t) {
             float p = expf(scores[t] - m);
             scores[t] = p;
             sum += p;
@@ -362,7 +382,7 @@ __global__ void k_flash_decode_gqa_f32(
     float inv_sum = s_sum;
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float acc = 0.0f;
-        for (int t = 0; t < seq_len; ++t) {
+        for (int t = start_t; t < seq_len; ++t) {
             const __half * vh = v_cache + (size_t)t * kv_dim + kv_h * head_dim;
             acc += scores[t] * __half2float(vh[d]);
         }
@@ -376,8 +396,11 @@ void cuda_rmsnorm_f32(const float * x, const float * w, float * out, int n, floa
     k_rmsnorm_f32<<<1, 256, 0, stream>>>(x, w, out, n, eps);
 }
 
-void cuda_rope_f32(float * vec, int n_heads, int head_dim, int pos, float freq_base, cudaStream_t stream) {
-    k_rope_f32<<<n_heads, head_dim / 2, 0, stream>>>(vec, n_heads, head_dim, pos, freq_base);
+void cuda_rope_f32(float * vec, int n_heads, int head_dim, int rope_dim, int pos, float freq_base, int neox, cudaStream_t stream) {
+    int n_pairs = rope_dim / 2;
+    if (n_pairs > 0) {
+        k_rope_f32<<<n_heads, n_pairs, 0, stream>>>(vec, n_heads, head_dim, rope_dim, pos, freq_base, neox);
+    }
 }
 
 void cuda_matvec_q4_0_f32(const void * W, const float * x, float * y, int rows, int cols, cudaStream_t stream) {
@@ -467,6 +490,10 @@ int cuda_copy_h2d(void * dst, const void * src, size_t bytes) {
     return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess ? 0 : -1;
 }
 
+int cuda_copy_d2d(void * dst, const void * src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess ? 0 : -1;
+}
+
 int cuda_copy_d2h(void * dst, const void * src, size_t bytes) {
     return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
@@ -501,6 +528,17 @@ void cuda_silu_mul_f32(float * gate, const float * up, int n, cudaStream_t strea
     k_silu_mul_f32<<<blocks, 256, 0, stream>>>(gate, up, n);
 }
 
+void cuda_gelu_mul_f32(float * gate, const float * up, int n, cudaStream_t stream) {
+    int blocks = (n + 255) / 256;
+    k_gelu_mul_f32<<<blocks, 256, 0, stream>>>(gate, up, n);
+}
+
+void cuda_attn_gate_sigmoid_f32(float * attn_out, const float * gates, int n_head, int head_dim, cudaStream_t stream) {
+    int total = n_head * head_dim;
+    int blocks = (total + 255) / 256;
+    k_attn_gate_sigmoid_f32<<<blocks, 256, 0, stream>>>(attn_out, gates, n_head, head_dim);
+}
+
 void cuda_add_residual_f32(float * dst, const float * src, int n, cudaStream_t stream) {
     int blocks = (n + 255) / 256;
     k_add_residual_f32<<<blocks, 256, 0, stream>>>(dst, src, n);
@@ -511,9 +549,9 @@ void cuda_kv_cache_update_f16(void * k_cache, void * v_cache, const float * k, c
     k_kv_cache_update_f16<<<blocks, 256, 0, stream>>>((__half *)k_cache, (__half *)v_cache, k, v, pos, kv_dim);
 }
 
-void cuda_flash_decode_gqa_f32(const float * q, const void * k_cache, const void * v_cache, float * out, int seq_len, int n_head, int n_head_kv, int head_dim, cudaStream_t stream) {
+void cuda_flash_decode_gqa_f32(const float * q, const void * k_cache, const void * v_cache, float * out, int seq_len, int n_head, int n_head_kv, int head_dim, int sliding_window, cudaStream_t stream) {
     size_t smem_bytes = (size_t)seq_len * sizeof(float);
-    k_flash_decode_gqa_f32<<<n_head, 128, smem_bytes, stream>>>(q, (const __half *)k_cache, (const __half *)v_cache, out, seq_len, n_head, n_head_kv, head_dim);
+    k_flash_decode_gqa_f32<<<n_head, 128, smem_bytes, stream>>>(q, (const __half *)k_cache, (const __half *)v_cache, out, seq_len, n_head, n_head_kv, head_dim, sliding_window);
 }
 
 } // extern "C"

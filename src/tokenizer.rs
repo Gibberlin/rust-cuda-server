@@ -71,6 +71,8 @@ pub enum ChatTemplate {
     Spark,
     ChatMl,
     Llama3,
+    Gemma,
+    Phi3,
 }
 
 pub struct Tokenizer {
@@ -166,6 +168,10 @@ impl Tokenizer {
             ChatTemplate::ChatMl
         } else if tmpl_str.contains("<|start_header_id|>") {
             ChatTemplate::Llama3
+        } else if tmpl_str.contains("<start_of_turn>") {
+            ChatTemplate::Gemma
+        } else if tmpl_str.contains("<|end|>") && tmpl_str.contains("<|assistant|>") {
+            ChatTemplate::Phi3
         } else {
             ChatTemplate::Raw
         };
@@ -202,6 +208,12 @@ impl Tokenizer {
             }
             ChatTemplate::Llama3 => {
                 format!("<|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+            }
+            ChatTemplate::Gemma => {
+                format!("<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n")
+            }
+            ChatTemplate::Phi3 => {
+                format!("<|user|>\n{user_msg}<|end|>\n<|assistant|>\n")
             }
             ChatTemplate::Raw => user_msg.to_string(),
         }
@@ -320,6 +332,37 @@ impl Tokenizer {
                     out.push_str(&format!("<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"));
                 }
                 out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                out
+            }
+            ChatTemplate::Gemma => {
+                let mut out = String::new();
+                let mut sys_prefix = String::new();
+                for (role, content) in &normalized {
+                    if role == "system" {
+                        if !sys_prefix.is_empty() {
+                            sys_prefix.push_str("\n\n");
+                        }
+                        sys_prefix.push_str(content);
+                        continue;
+                    }
+                    let gemma_role = if role == "assistant" { "model" } else { "user" };
+                    let text = if gemma_role == "user" && !sys_prefix.is_empty() {
+                        let p = std::mem::take(&mut sys_prefix);
+                        format!("{p}\n\n{content}")
+                    } else {
+                        content.clone()
+                    };
+                    out.push_str(&format!("<start_of_turn>{gemma_role}\n{text}<end_of_turn>\n"));
+                }
+                out.push_str("<start_of_turn>model\n");
+                out
+            }
+            ChatTemplate::Phi3 => {
+                let mut out = String::new();
+                for (role, content) in &normalized {
+                    out.push_str(&format!("<|{role}|>\n{content}<|end|>\n"));
+                }
+                out.push_str("<|assistant|>\n");
                 out
             }
             ChatTemplate::Raw => {

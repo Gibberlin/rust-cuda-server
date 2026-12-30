@@ -343,6 +343,38 @@ $("btnRestart").addEventListener("click", async () => {
   await refreshStatusAndLogs();
 });
 
+$("btnCopyOpenClaw").addEventListener("click", async () => {
+  const port = currentStatus?.port || currentSettings?.port || 8080;
+  const modelId = currentStatus?.model_id || "local-model";
+  const cfg = {
+    models: {
+      providers: {
+        ferrollama: {
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          api: "openai-completions",
+          auth: "none",
+          models: [{ id: modelId, input: ["text"] }],
+        },
+      },
+    },
+    agents: {
+      defaults: {
+        primaryModel: `ferrollama/${modelId}`,
+      },
+    },
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
+    const btn = $("btnCopyOpenClaw");
+    const prev = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => { btn.textContent = prev; }, 1600);
+  } catch (err) {
+    $("dashError").textContent = `Clipboard error: ${err}`;
+    $("dashError").classList.remove("hidden");
+  }
+});
+
 function appendChat(role, text) {
   const el = document.createElement("div");
   el.className = `msg ${role}`;

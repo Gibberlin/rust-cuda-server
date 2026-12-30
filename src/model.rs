@@ -21,6 +21,10 @@ pub struct ModelConfig {
     pub n_ctx: usize,
     pub rms_eps: f32,
     pub rope_freq_base: f32,
+    pub embed_scale: f32,
+    pub rmsnorm_unit_offset: bool,
+    pub use_gelu_mlp: bool,
+    pub final_logit_softcap: Option<f32>,
 }
 
 pub enum QkvProj<'a> {
@@ -43,6 +47,10 @@ pub struct LayerWeights<'a> {
     pub bv: Option<TensorView<'a>>,
     pub ffn_norm: &'a [u8],
     pub ffn_norm_ty: GgmlType,
+    pub q_norm: Option<(&'a [u8], GgmlType)>,
+    pub k_norm: Option<(&'a [u8], GgmlType)>,
+    pub attn_post_norm: Option<(&'a [u8], GgmlType)>,
+    pub ffn_post_norm: Option<(&'a [u8], GgmlType)>,
     pub w_gate: TensorView<'a>,
     pub w_up: TensorView<'a>,
     pub w_down: TensorView<'a>,
@@ -106,9 +114,11 @@ pub struct GpuWorkspace {
     pub v_cache: Vec<GpuBuffer>,
     pub d_x: GpuBuffer,
     pub d_xb: GpuBuffer,
+    pub d_qkv: GpuBuffer,
     pub d_q: GpuBuffer,
     pub d_k: GpuBuffer,
     pub d_v: GpuBuffer,
+    pub d_head_gates: GpuBuffer,
     pub d_attn_out: GpuBuffer,
     pub d_proj: GpuBuffer,
     pub d_gate: GpuBuffer,
@@ -225,8 +235,36 @@ impl<'a> Transformer<'a> {
             };
             let mut attn_gate = tensor_view(gguf, &format!("blk.{i}.attn_gate.weight")).ok();
             let mut wo = tensor_view(gguf, &format!("blk.{i}.attn_output.weight"))?;
-            let mut w_gate = tensor_view(gguf, &format!("blk.{i}.ffn_gate.weight"))?;
-            let mut w_up = tensor_view(gguf, &format!("blk.{i}.ffn_up.weight"))?;
+            let (mut w_gate, mut w_up) =
+                if let Ok(g) = tensor_view(gguf, &format!("blk.{i}.ffn_gate.weight")) {
+                    (g, tensor_view(gguf, &format!("blk.{i}.ffn_up.weight"))?)
+                } else {
+                    // Phi-3/Phi-4 style fused gate+up projection in ffn_up.weight
+                    let fused_up = tensor_view(gguf, &format!("blk.{i}.ffn_up.weight"))?;
+                    if fused_up.rows == n_ff * 2 {
+                        let half_rows = n_ff;
+                        let rb = fused_up.ty.row_bytes(fused_up.cols).map_err(GgufError)?;
+                        let mid = half_rows * rb;
+                        (
+                            TensorView {
+                                data: &fused_up.data[..mid],
+                                ty: fused_up.ty,
+                                rows: half_rows,
+                                cols: fused_up.cols,
+                                gpu: None,
+                            },
+                            TensorView {
+                                data: &fused_up.data[mid..],
+                                ty: fused_up.ty,
+                                rows: half_rows,
+                                cols: fused_up.cols,
+                                gpu: None,
+                            },
+                        )
+                    } else {
+                        return Err(GgufError(format!("missing tensor blk.{i}.ffn_gate.weight")));
+                    }
+                };
             let mut w_down = tensor_view(gguf, &format!("blk.{i}.ffn_down.weight"))?;
 
             let mut on_gpu = false;
@@ -272,6 +310,12 @@ impl<'a> Transformer<'a> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
+            let opt_norm = |suffix: &str| -> Option<(&'a [u8], GgmlType)> {
+                let info = gguf.tensors.get(&format!("blk.{i}.{suffix}"))?;
+                let bytes = gguf.tensor_bytes(info).ok()?;
+                Some((bytes, info.ggml_type))
+            };
+
             layers.push(LayerWeights {
                 attn_norm: gguf.tensor_bytes(attn_norm_info)?,
                 attn_norm_ty: attn_norm_info.ggml_type,
@@ -283,6 +327,10 @@ impl<'a> Transformer<'a> {
                 bv: tensor_view(gguf, &format!("blk.{i}.attn_v.bias")).ok(),
                 ffn_norm: gguf.tensor_bytes(ffn_norm_info)?,
                 ffn_norm_ty: ffn_norm_info.ggml_type,
+                q_norm: opt_norm("attn_q_norm.weight"),
+                k_norm: opt_norm("attn_k_norm.weight"),
+                attn_post_norm: opt_norm("post_attention_norm.weight").or_else(|| opt_norm("attn_post_norm.weight")),
+                ffn_post_norm: opt_norm("post_ffw_norm.weight").or_else(|| opt_norm("ffn_post_norm.weight")),
                 w_gate,
                 w_up,
                 w_down,
@@ -292,6 +340,15 @@ impl<'a> Transformer<'a> {
                 on_gpu,
             });
         }
+
+        let is_gemma = arch.starts_with("gemma");
+        let embed_scale = if is_gemma { (n_embd as f32).sqrt() } else { 1.0 };
+        let use_gelu_mlp = arch == "spark2_5" || is_gemma;
+        let final_logit_softcap = gguf
+            .metadata
+            .get(&format!("{arch}.final_logit_softcapping"))
+            .and_then(|v| v.as_f32())
+            .filter(|&c| c > 0.0);
 
         let cfg = ModelConfig {
             arch,
@@ -305,21 +362,27 @@ impl<'a> Transformer<'a> {
             n_ctx,
             rms_eps,
             rope_freq_base,
+            embed_scale,
+            rmsnorm_unit_offset: is_gemma,
+            use_gelu_mlp,
+            final_logit_softcap,
         };
 
         let gpu_ws = if cuda.is_some()
             && gpu_layers_loaded == n_layers
             && output.gpu.is_some()
-            && cfg.arch == "llama"
+            && !cfg.rmsnorm_unit_offset
+            && cfg.final_logit_softcap.is_none()
+            && matches!(cfg.arch.as_str(), "llama" | "qwen2" | "spark2_5")
             && layers.iter().all(|l| {
                 l.on_gpu
                     && l.bq.is_none()
                     && l.bk.is_none()
                     && l.bv.is_none()
-                    && l.attn_gate.is_none()
-                    && l.sliding_window.is_none()
-                    && l.rope_dim == cfg.head_dim
-                    && matches!(l.qkv, QkvProj::Separate { .. })
+                    && l.q_norm.is_none()
+                    && l.k_norm.is_none()
+                    && l.attn_post_norm.is_none()
+                    && l.ffn_post_norm.is_none()
             }) {
             build_gpu_workspace(&cfg, &layers, output_norm, output_norm_info.ggml_type).map(Mutex::new)
         } else {
@@ -361,6 +424,11 @@ impl<'a> Transformer<'a> {
 
         let mut x = vec![0.0f32; d];
         embed_row(&self.token_embd, token as usize, &mut x);
+        if self.cfg.embed_scale != 1.0 {
+            for v in &mut x {
+                *v *= self.cfg.embed_scale;
+            }
+        }
 
         if let (Some(cuda), Some(ws_mutex)) = (&self.cuda, &self.gpu_ws) {
             let ws = ws_mutex.lock().unwrap();
@@ -382,8 +450,9 @@ impl<'a> Transformer<'a> {
         let mut norm_w = vec![0.0f32; d];
 
         let cuda_ref = self.cuda.as_ref();
+        let unit_off = self.cfg.rmsnorm_unit_offset;
         for (l, layer) in self.layers.iter().enumerate() {
-            read_f32_slice(layer.attn_norm, layer.attn_norm_ty, &mut norm_w);
+            read_norm_slice(layer.attn_norm, layer.attn_norm_ty, &mut norm_w, unit_off);
             backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
 
             match &layer.qkv {
@@ -408,6 +477,12 @@ impl<'a> Transformer<'a> {
             }
             if let Some(bv) = &layer.bv {
                 add_bias(bv, &mut v);
+            }
+            if let Some((qn, qn_ty)) = layer.q_norm {
+                apply_head_rmsnorm(backend, &mut q, self.cfg.n_head, self.cfg.head_dim, qn, qn_ty, self.cfg.rms_eps, unit_off);
+            }
+            if let Some((kn, kn_ty)) = layer.k_norm {
+                apply_head_rmsnorm(backend, &mut k, self.cfg.n_head_kv, self.cfg.head_dim, kn, kn_ty, self.cfg.rms_eps, unit_off);
             }
 
             let neox = self.cfg.arch != "llama";
@@ -444,30 +519,47 @@ impl<'a> Transformer<'a> {
             }
 
             matvec_dispatch(cuda_ref, backend, &layer.wo, &attn_out, &mut proj);
+            if let Some((pn, pn_ty)) = layer.attn_post_norm {
+                read_norm_slice(pn, pn_ty, &mut norm_w, unit_off);
+                let mut tmp_proj = vec![0.0f32; d];
+                backend.rmsnorm(&proj, &norm_w, self.cfg.rms_eps, &mut tmp_proj);
+                proj = tmp_proj;
+            }
             backend.add_inplace(&mut x, &proj);
 
-            read_f32_slice(layer.ffn_norm, layer.ffn_norm_ty, &mut norm_w);
+            read_norm_slice(layer.ffn_norm, layer.ffn_norm_ty, &mut norm_w, unit_off);
             backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
 
             matvec_dispatch(cuda_ref, backend, &layer.w_gate, &xb, &mut gate);
             matvec_dispatch(cuda_ref, backend, &layer.w_up, &xb, &mut up);
-            if self.cfg.arch == "spark2_5" {
+            if self.cfg.use_gelu_mlp {
                 backend.gelu_mul_inplace(&mut gate, &up);
             } else {
                 backend.silu_mul_inplace(&mut gate, &up);
             }
             matvec_dispatch(cuda_ref, backend, &layer.w_down, &gate, &mut proj);
+            if let Some((pn, pn_ty)) = layer.ffn_post_norm {
+                read_norm_slice(pn, pn_ty, &mut norm_w, unit_off);
+                let mut tmp_proj = vec![0.0f32; d];
+                backend.rmsnorm(&proj, &norm_w, self.cfg.rms_eps, &mut tmp_proj);
+                proj = tmp_proj;
+            }
             backend.add_inplace(&mut x, &proj);
         }
 
         if !need_logits {
             return Vec::new();
         }
-        read_f32_slice(self.output_norm, self.output_norm_ty, &mut norm_w);
+        read_norm_slice(self.output_norm, self.output_norm_ty, &mut norm_w, unit_off);
         backend.rmsnorm(&x, &norm_w, self.cfg.rms_eps, &mut xb);
 
         let mut logits = vec![0.0f32; self.cfg.n_vocab];
         matvec_dispatch(cuda_ref, backend, &self.output, &xb, &mut logits);
+        if let Some(cap) = self.cfg.final_logit_softcap {
+            for l in &mut logits {
+                *l = (*l / cap).tanh() * cap;
+            }
+        }
         logits
     }
 
@@ -487,20 +579,25 @@ impl<'a> Transformer<'a> {
         let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
         let eps = self.cfg.rms_eps;
 
+        let neox = self.cfg.arch != "llama";
         for (l, layer) in self.layers.iter().enumerate() {
             let norms = &ws.layer_norms[l];
             cuda.rmsnorm_gpu(&ws.d_x, &norms.attn_norm, &ws.d_xb, d, eps);
 
-            if let QkvProj::Separate { wq, wk, wv } = &layer.qkv {
-                cuda.matvec_gpu(wq.gpu.as_ref()?, wq.ty, wq.rows, wq.cols, &ws.d_xb, &ws.d_q);
-                cuda.matvec_gpu(wk.gpu.as_ref()?, wk.ty, wk.rows, wk.cols, &ws.d_xb, &ws.d_k);
-                cuda.matvec_gpu(wv.gpu.as_ref()?, wv.ty, wv.rows, wv.cols, &ws.d_xb, &ws.d_v);
-            } else {
-                return None;
+            match &layer.qkv {
+                QkvProj::Separate { wq, wk, wv } => {
+                    cuda.matvec_gpu(wq.gpu.as_ref()?, wq.ty, wq.rows, wq.cols, &ws.d_xb, &ws.d_q);
+                    cuda.matvec_gpu(wk.gpu.as_ref()?, wk.ty, wk.rows, wk.cols, &ws.d_xb, &ws.d_k);
+                    cuda.matvec_gpu(wv.gpu.as_ref()?, wv.ty, wv.rows, wv.cols, &ws.d_xb, &ws.d_v);
+                }
+                QkvProj::Fused(wqkv) => {
+                    cuda.matvec_gpu(wqkv.gpu.as_ref()?, wqkv.ty, wqkv.rows, wqkv.cols, &ws.d_xb, &ws.d_qkv);
+                    cuda.split_qkv_gpu(&ws.d_qkv, &ws.d_q, &ws.d_k, &ws.d_v, q_dim, kv_dim);
+                }
             }
 
-            cuda.rope_gpu(&ws.d_q, self.cfg.n_head, self.cfg.head_dim, pos, layer.rope_freq_base);
-            cuda.rope_gpu(&ws.d_k, self.cfg.n_head_kv, self.cfg.head_dim, pos, layer.rope_freq_base);
+            cuda.rope_gpu(&ws.d_q, self.cfg.n_head, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base, neox);
+            cuda.rope_gpu(&ws.d_k, self.cfg.n_head_kv, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base, neox);
             cuda.kv_update_gpu(&ws.k_cache[l], &ws.v_cache[l], &ws.d_k, &ws.d_v, pos, kv_dim);
             cuda.flash_decode_gqa_gpu(
                 &ws.d_q,
@@ -511,7 +608,20 @@ impl<'a> Transformer<'a> {
                 self.cfg.n_head,
                 self.cfg.n_head_kv,
                 self.cfg.head_dim,
+                layer.sliding_window.unwrap_or(0),
             );
+
+            if let Some(attn_gate) = &layer.attn_gate {
+                cuda.matvec_gpu(
+                    attn_gate.gpu.as_ref()?,
+                    attn_gate.ty,
+                    attn_gate.rows,
+                    attn_gate.cols,
+                    &ws.d_xb,
+                    &ws.d_head_gates,
+                );
+                cuda.attn_gate_sigmoid_gpu(&ws.d_attn_out, &ws.d_head_gates, self.cfg.n_head, self.cfg.head_dim);
+            }
 
             cuda.matvec_gpu(
                 layer.wo.gpu.as_ref()?,
@@ -540,7 +650,11 @@ impl<'a> Transformer<'a> {
                 &ws.d_xb,
                 &ws.d_up,
             );
-            cuda.silu_mul_gpu(&ws.d_gate, &ws.d_up, self.cfg.n_ff);
+            if self.cfg.use_gelu_mlp {
+                cuda.gelu_mul_gpu(&ws.d_gate, &ws.d_up, self.cfg.n_ff);
+            } else {
+                cuda.silu_mul_gpu(&ws.d_gate, &ws.d_up, self.cfg.n_ff);
+            }
             cuda.matvec_gpu(
                 layer.w_down.gpu.as_ref()?,
                 layer.w_down.ty,
@@ -612,9 +726,11 @@ fn build_gpu_workspace(
         v_cache,
         d_x: GpuBuffer::zeros(d * 4)?,
         d_xb: GpuBuffer::zeros(d * 4)?,
+        d_qkv: GpuBuffer::zeros((q_dim + 2 * kv_dim) * 4)?,
         d_q: GpuBuffer::zeros(q_dim * 4)?,
         d_k: GpuBuffer::zeros(kv_dim * 4)?,
         d_v: GpuBuffer::zeros(kv_dim * 4)?,
+        d_head_gates: GpuBuffer::zeros(cfg.n_head * 4)?,
         d_attn_out: GpuBuffer::zeros(q_dim * 4)?,
         d_proj: GpuBuffer::zeros(d * 4)?,
         d_gate: GpuBuffer::zeros(cfg.n_ff * 4)?,
@@ -679,6 +795,35 @@ fn add_bias(bias: &TensorView<'_>, dst: &mut [f32]) {
     read_f32_slice(bias.data, bias.ty, &mut tmp);
     for (d, b) in dst.iter_mut().zip(tmp.iter()) {
         *d += *b;
+    }
+}
+
+fn read_norm_slice(src: &[u8], ty: GgmlType, dst: &mut [f32], unit_offset: bool) {
+    read_f32_slice(src, ty, dst);
+    if unit_offset {
+        for v in dst.iter_mut() {
+            *v += 1.0;
+        }
+    }
+}
+
+fn apply_head_rmsnorm(
+    backend: &dyn Backend,
+    vec: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    w_bytes: &[u8],
+    w_ty: GgmlType,
+    eps: f32,
+    unit_offset: bool,
+) {
+    let mut w = vec![0.0f32; head_dim];
+    read_norm_slice(w_bytes, w_ty, &mut w, unit_offset);
+    let mut out = vec![0.0f32; head_dim];
+    for h in 0..n_heads {
+        let slice = &mut vec[h * head_dim..(h + 1) * head_dim];
+        backend.rmsnorm(slice, &w, eps, &mut out);
+        slice.copy_from_slice(&out);
     }
 }
 

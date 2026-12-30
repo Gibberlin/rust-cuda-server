@@ -295,7 +295,21 @@ pub fn validate_model(path: &str) -> ModelValidationInfo {
     match GgufFile::open(p) {
         Ok(gguf) => {
             let arch = gguf.arch().to_string();
-            let supported_arch = matches!(arch.as_str(), "llama" | "qwen2" | "spark2_5");
+            let supported_arch = matches!(
+                arch.as_str(),
+                "llama"
+                    | "qwen2"
+                    | "qwen3"
+                    | "spark2_5"
+                    | "gemma"
+                    | "gemma2"
+                    | "gemma3"
+                    | "phi3"
+                    | "mistral"
+                    | "starcoder2"
+                    | "granite"
+                    | "olmo2"
+            );
             if !supported_arch {
                 return ModelValidationInfo {
                     valid: false,
@@ -310,7 +324,7 @@ pub fn validate_model(path: &str) -> ModelValidationInfo {
                     fits_full_gpu: false,
                     fit_gpu_layers: 0,
                     total_layers: 0,
-                    message: format!("Unsupported GGUF architecture '{arch}' (supported: llama, qwen2, spark2_5)"),
+                    message: format!("Unsupported GGUF architecture '{arch}'"),
                     compatibility_summary: String::new(),
                 };
             }

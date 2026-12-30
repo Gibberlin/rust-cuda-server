@@ -135,7 +135,20 @@ fn handle_connection(
             write_response(stream, "200 OK", "text/html; charset=utf-8", include_str!("../assets/mcp.html"), origin_ref)
         }
         ("GET", "/health") => write_response(stream, "200 OK", "application/json", r#"{"status":"ok"}"#, origin_ref),
-        ("GET", "/v1/models") => {
+        ("GET", "/props") => {
+            let escaped = json_escape(&cfg.model_id);
+            let resp = format!(
+                r#"{{"default_generation_settings":{{"n_ctx":{}}},"total_slots":1,"model_alias":"{escaped}","arch":"{}"}}"#,
+                model.cfg.n_ctx,
+                json_escape(&model.cfg.arch)
+            );
+            write_response(stream, "200 OK", "application/json", &resp, origin_ref)
+        }
+        ("GET", "/slots") => {
+            let resp = format!(r#"[{{"id":0,"is_processing":false,"n_ctx":{}}}]"#, model.cfg.n_ctx);
+            write_response(stream, "200 OK", "application/json", &resp, origin_ref)
+        }
+        ("GET", "/v1/models") | ("GET", "/models") => {
             let escaped = json_escape(&cfg.model_id);
             let resp = format!(
                 r#"{{"object":"list","data":[{{"id":"{escaped}","object":"model","owned_by":"local"}}]}}"#

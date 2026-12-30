@@ -17,14 +17,17 @@ extern "C" {
     pub fn cuda_matvec_q4_k_f32(w: *const c_void, x: *const f32, y: *mut f32, rows: i32, cols: i32, stream: *mut c_void);
     pub fn cuda_matvec_q6_k_f32(w: *const c_void, x: *const f32, y: *mut f32, rows: i32, cols: i32, stream: *mut c_void);
     pub fn cuda_rmsnorm_f32(x: *const f32, w: *const f32, out: *mut f32, n: i32, eps: f32, stream: *mut c_void);
-    pub fn cuda_rope_f32(vec: *mut f32, n_heads: i32, head_dim: i32, pos: i32, freq_base: f32, stream: *mut c_void);
+    pub fn cuda_rope_f32(vec: *mut f32, n_heads: i32, head_dim: i32, rope_dim: i32, pos: i32, freq_base: f32, neox: i32, stream: *mut c_void);
     pub fn cuda_silu_mul_f32(gate: *mut f32, up: *const f32, n: i32, stream: *mut c_void);
+    pub fn cuda_gelu_mul_f32(gate: *mut f32, up: *const f32, n: i32, stream: *mut c_void);
+    pub fn cuda_attn_gate_sigmoid_f32(attn_out: *mut f32, gates: *const f32, n_head: i32, head_dim: i32, stream: *mut c_void);
     pub fn cuda_add_residual_f32(dst: *mut f32, src: *const f32, n: i32, stream: *mut c_void);
     pub fn cuda_kv_cache_update_f16(k_cache: *mut c_void, v_cache: *mut c_void, k: *const f32, v: *const f32, pos: i32, kv_dim: i32, stream: *mut c_void);
-    pub fn cuda_flash_decode_gqa_f32(q: *const f32, k_cache: *const c_void, v_cache: *const c_void, out: *mut f32, seq_len: i32, n_head: i32, n_head_kv: i32, head_dim: i32, stream: *mut c_void);
+    pub fn cuda_flash_decode_gqa_f32(q: *const f32, k_cache: *const c_void, v_cache: *const c_void, out: *mut f32, seq_len: i32, n_head: i32, n_head_kv: i32, head_dim: i32, sliding_window: i32, stream: *mut c_void);
     pub fn cuda_alloc_and_copy(host_ptr: *const c_void, bytes: usize) -> *mut c_void;
     pub fn cuda_free_ptr(dev_ptr: *mut c_void);
     pub fn cuda_copy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn cuda_copy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn cuda_copy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn cuda_select_best_device() -> i32;
     pub fn cuda_get_device_info(
@@ -291,16 +294,27 @@ impl CudaContext {
         }
     }
 
-    pub fn rope_gpu(&self, vec: &GpuBuffer, n_heads: usize, head_dim: usize, pos: usize, freq_base: f32) {
+    pub fn rope_gpu(&self, vec: &GpuBuffer, n_heads: usize, head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32, neox: bool) {
         unsafe {
             cuda_rope_f32(
                 vec.ptr as *mut f32,
                 n_heads as i32,
                 head_dim as i32,
+                rope_dim as i32,
                 pos as i32,
                 freq_base,
+                if neox { 1 } else { 0 },
                 ptr::null_mut(),
             );
+        }
+    }
+
+    pub fn split_qkv_gpu(&self, qkv: &GpuBuffer, q: &GpuBuffer, k: &GpuBuffer, v: &GpuBuffer, q_dim: usize, kv_dim: usize) {
+        unsafe {
+            let base = qkv.ptr as *const u8;
+            cuda_copy_d2d(q.ptr, base as *const c_void, q_dim * 4);
+            cuda_copy_d2d(k.ptr, base.add(q_dim * 4) as *const c_void, kv_dim * 4);
+            cuda_copy_d2d(v.ptr, base.add((q_dim + kv_dim) * 4) as *const c_void, kv_dim * 4);
         }
     }
 
@@ -336,6 +350,7 @@ impl CudaContext {
         n_head: usize,
         n_head_kv: usize,
         head_dim: usize,
+        sliding_window: usize,
     ) {
         unsafe {
             cuda_flash_decode_gqa_f32(
@@ -347,6 +362,7 @@ impl CudaContext {
                 n_head as i32,
                 n_head_kv as i32,
                 head_dim as i32,
+                sliding_window as i32,
                 ptr::null_mut(),
             );
         }
@@ -355,6 +371,24 @@ impl CudaContext {
     pub fn silu_mul_gpu(&self, gate: &GpuBuffer, up: &GpuBuffer, n: usize) {
         unsafe {
             cuda_silu_mul_f32(gate.ptr as *mut f32, up.ptr as *const f32, n as i32, ptr::null_mut());
+        }
+    }
+
+    pub fn gelu_mul_gpu(&self, gate: &GpuBuffer, up: &GpuBuffer, n: usize) {
+        unsafe {
+            cuda_gelu_mul_f32(gate.ptr as *mut f32, up.ptr as *const f32, n as i32, ptr::null_mut());
+        }
+    }
+
+    pub fn attn_gate_sigmoid_gpu(&self, attn_out: &GpuBuffer, gates: &GpuBuffer, n_head: usize, head_dim: usize) {
+        unsafe {
+            cuda_attn_gate_sigmoid_f32(
+                attn_out.ptr as *mut f32,
+                gates.ptr as *const f32,
+                n_head as i32,
+                head_dim as i32,
+                ptr::null_mut(),
+            );
         }
     }
 
@@ -409,9 +443,12 @@ impl CudaContext {
     }
     pub fn rmsnorm_gpu(&self, _x: &GpuBuffer, _w: &GpuBuffer, _out: &GpuBuffer, _n: usize, _eps: f32) {}
     pub fn matvec_gpu(&self, _w: &GpuBuffer, _ty: GgmlType, _rows: usize, _cols: usize, _x: &GpuBuffer, _y: &GpuBuffer) {}
-    pub fn rope_gpu(&self, _vec: &GpuBuffer, _n_heads: usize, _head_dim: usize, _pos: usize, _freq_base: f32) {}
+    pub fn rope_gpu(&self, _vec: &GpuBuffer, _n_heads: usize, _head_dim: usize, _rope_dim: usize, _pos: usize, _freq_base: f32, _neox: bool) {}
+    pub fn split_qkv_gpu(&self, _qkv: &GpuBuffer, _q: &GpuBuffer, _k: &GpuBuffer, _v: &GpuBuffer, _q_dim: usize, _kv_dim: usize) {}
     pub fn kv_update_gpu(&self, _kc: &GpuBuffer, _vc: &GpuBuffer, _k: &GpuBuffer, _v: &GpuBuffer, _pos: usize, _kv_dim: usize) {}
-    pub fn flash_decode_gqa_gpu(&self, _q: &GpuBuffer, _kc: &GpuBuffer, _vc: &GpuBuffer, _out: &GpuBuffer, _sl: usize, _nh: usize, _nhkv: usize, _hd: usize) {}
+    pub fn flash_decode_gqa_gpu(&self, _q: &GpuBuffer, _kc: &GpuBuffer, _vc: &GpuBuffer, _out: &GpuBuffer, _sl: usize, _nh: usize, _nhkv: usize, _hd: usize, _sw: usize) {}
     pub fn silu_mul_gpu(&self, _gate: &GpuBuffer, _up: &GpuBuffer, _n: usize) {}
+    pub fn gelu_mul_gpu(&self, _gate: &GpuBuffer, _up: &GpuBuffer, _n: usize) {}
+    pub fn attn_gate_sigmoid_gpu(&self, _attn_out: &GpuBuffer, _gates: &GpuBuffer, _n_head: usize, _head_dim: usize) {}
     pub fn add_residual_gpu(&self, _dst: &GpuBuffer, _src: &GpuBuffer, _n: usize) {}
 }
