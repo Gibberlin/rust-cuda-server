@@ -33,12 +33,17 @@ pub struct AppSettings {
 
 impl Default for AppSettings {
     fn default() -> Self {
+        let has_nvidia = query_cuda_device().is_some();
         Self {
             model_path: String::new(),
             port: 8080,
             auto_start_server: false,
-            offload_mode: default_offload_mode(),
-            n_gpu_layers: 99,
+            offload_mode: if has_nvidia {
+                "gpu".to_string()
+            } else {
+                "cpu".to_string()
+            },
+            n_gpu_layers: if has_nvidia { 99 } else { 0 },
             n_ctx: 2048,
             max_tokens: 256,
             temp: 0.7,
@@ -89,7 +94,11 @@ pub fn load_settings() -> AppSettings {
     let mut settings = raw
         .and_then(|s| serde_json::from_str::<AppSettings>(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default();
-    if settings.offload_mode == "gpu" && settings.n_gpu_layers == 0 && query_cuda_device().is_some() {
+    let has_nvidia = query_cuda_device().is_some();
+    if !has_nvidia {
+        settings.offload_mode = "cpu".to_string();
+        settings.n_gpu_layers = 0;
+    } else if settings.offload_mode == "gpu" && settings.n_gpu_layers == 0 {
         settings.n_gpu_layers = 99;
     }
     settings

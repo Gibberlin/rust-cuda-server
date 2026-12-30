@@ -24,6 +24,8 @@ pub struct PreflightReport {
     pub vram_total_mb: usize,
     pub vram_free_mb: usize,
     pub avx2_available: bool,
+    pub system_ram_free_mb: usize,
+    pub system_ram_total_mb: usize,
     pub free_disk_gb: f64,
     pub checks: Vec<PreflightCheck>,
 }
@@ -33,7 +35,17 @@ pub struct ModelValidationInfo {
     pub valid: bool,
     pub arch: String,
     pub tensor_count: usize,
+    pub model_size_mb: usize,
+    pub fits_cpu_ram: bool,
+    pub ram_free_mb: usize,
+    pub ram_total_mb: usize,
+    pub cuda_available: bool,
+    pub gpu_name: Option<String>,
+    pub fits_full_gpu: bool,
+    pub fit_gpu_layers: usize,
+    pub total_layers: usize,
     pub message: String,
+    pub compatibility_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,26 +157,45 @@ pub fn run_preflight_checks(min_disk_gb: f64, model_path: Option<&str>) -> Prefl
 
     if cuda_compiled {
         checks.push(PreflightCheck {
-            name: "NVIDIA CUDA GPU & Runtime".into(),
+            name: "NVIDIA Dedicated GPU (CUDA)".into(),
             passed: cuda_available,
             required: false,
             detail: match &gpu_info {
                 Some(g) => format!("{} ({} MB free / {} MB total VRAM)", g.name, g.free_vram_mb, g.total_vram_mb),
-                None => "CUDA binary compiled, but no compatible NVIDIA GPU/driver detected".into(),
+                None => "No NVIDIA CUDA GPU detected — running in System RAM + CPU mode".into(),
             },
             fix_hint: if cuda_available {
                 None
             } else {
-                Some("Install/update the NVIDIA GeForce/RTX driver or set GPU Layers to 0 for CPU mode.".into())
+                Some("NVIDIA RTX 20/30/40/50 GPU is optional. Your CPU + System RAM will run models automatically.".into())
             },
         });
     } else {
         checks.push(PreflightCheck {
-            name: "NVIDIA CUDA Support".into(),
+            name: "NVIDIA Dedicated GPU (CUDA)".into(),
             passed: true,
             required: false,
-            detail: "Built in CPU-only mode (build with --features cuda for RTX GPU acceleration)".into(),
+            detail: "Built in CPU-only mode".into(),
             fix_hint: None,
+        });
+    }
+
+    let (system_ram_free_mb, system_ram_total_mb) = query_system_ram_mb().unwrap_or((0, 0));
+    if system_ram_total_mb > 0 {
+        checks.push(PreflightCheck {
+            name: "System Memory (RAM)".into(),
+            passed: system_ram_free_mb >= 1024,
+            required: false,
+            detail: format!(
+                "{:.1} GB free / {:.1} GB total",
+                system_ram_free_mb as f64 / 1024.0,
+                system_ram_total_mb as f64 / 1024.0
+            ),
+            fix_hint: if system_ram_free_mb >= 1024 {
+                None
+            } else {
+                Some("Close unused applications to free up System RAM for model loading.".into())
+            },
         });
     }
 
@@ -224,6 +255,8 @@ pub fn run_preflight_checks(min_disk_gb: f64, model_path: Option<&str>) -> Prefl
         vram_total_mb,
         vram_free_mb,
         avx2_available,
+        system_ram_free_mb,
+        system_ram_total_mb,
         free_disk_gb,
         checks,
     }
@@ -231,14 +264,33 @@ pub fn run_preflight_checks(min_disk_gb: f64, model_path: Option<&str>) -> Prefl
 
 pub fn validate_model(path: &str) -> ModelValidationInfo {
     let p = Path::new(path);
+    let (ram_free_mb, ram_total_mb) = query_system_ram_mb().unwrap_or((0, 0));
+    let gpu_info = query_cuda_device();
+    let cuda_available = gpu_info.is_some();
+    let gpu_name = gpu_info.as_ref().map(|g| g.name.clone());
+
     if !p.exists() {
         return ModelValidationInfo {
             valid: false,
             arch: String::new(),
             tensor_count: 0,
+            model_size_mb: 0,
+            fits_cpu_ram: false,
+            ram_free_mb,
+            ram_total_mb,
+            cuda_available,
+            gpu_name,
+            fits_full_gpu: false,
+            fit_gpu_layers: 0,
+            total_layers: 0,
             message: format!("Model file not found: {path}"),
+            compatibility_summary: String::new(),
         };
     }
+
+    let file_size_mb = std::fs::metadata(p)
+        .map(|m| (m.len() / (1024 * 1024)) as usize)
+        .unwrap_or(0);
 
     match GgufFile::open(p) {
         Ok(gguf) => {
@@ -249,23 +301,122 @@ pub fn validate_model(path: &str) -> ModelValidationInfo {
                     valid: false,
                     arch: arch.clone(),
                     tensor_count: gguf.tensors.len(),
+                    model_size_mb: file_size_mb,
+                    fits_cpu_ram: false,
+                    ram_free_mb,
+                    ram_total_mb,
+                    cuda_available,
+                    gpu_name,
+                    fits_full_gpu: false,
+                    fit_gpu_layers: 0,
+                    total_layers: 0,
                     message: format!("Unsupported GGUF architecture '{arch}' (supported: llama, qwen2, spark2_5)"),
+                    compatibility_summary: String::new(),
                 };
             }
+
+            let fit = estimate_model_vram_fit(path).ok();
+            let (fits_full_gpu, fit_gpu_layers, total_layers) = match &fit {
+                Some(f) => (f.fits_completely, f.fit_layers, f.total_layers),
+                None => (false, 0, 0),
+            };
+            let fits_cpu_ram = ram_free_mb == 0 || file_size_mb + 256 <= ram_free_mb;
+
+            let gpu_text = if !cuda_available {
+                "No NVIDIA GPU (runs on System RAM + CPU)".to_string()
+            } else if fits_full_gpu {
+                format!("Full NVIDIA GPU Offload ({fit_gpu_layers}/{total_layers} layers in VRAM)")
+            } else if fit_gpu_layers > 0 {
+                format!("Partial GPU + RAM Hybrid ({fit_gpu_layers}/{total_layers} layers in VRAM)")
+            } else {
+                "Too large for VRAM (runs on System RAM + CPU)".to_string()
+            };
+            let ram_text = if fits_cpu_ram {
+                format!("System RAM + CPU Ready ({file_size_mb} MB / {ram_free_mb} MB free RAM)")
+            } else {
+                format!("Low System RAM ({file_size_mb} MB needed, {ram_free_mb} MB free)")
+            };
+
             ModelValidationInfo {
                 valid: true,
                 arch: arch.clone(),
                 tensor_count: gguf.tensors.len(),
-                message: format!("Valid GGUF v{} ({arch}, {} tensors)", gguf.version, gguf.tensors.len()),
+                model_size_mb: file_size_mb,
+                fits_cpu_ram,
+                ram_free_mb,
+                ram_total_mb,
+                cuda_available,
+                gpu_name,
+                fits_full_gpu,
+                fit_gpu_layers,
+                total_layers,
+                message: format!("Valid GGUF v{} ({arch}, {} tensors, {file_size_mb} MB)", gguf.version, gguf.tensors.len()),
+                compatibility_summary: format!("{gpu_text} • {ram_text}"),
             }
         }
         Err(e) => ModelValidationInfo {
             valid: false,
             arch: String::new(),
             tensor_count: 0,
+            model_size_mb: file_size_mb,
+            fits_cpu_ram: false,
+            ram_free_mb,
+            ram_total_mb,
+            cuda_available,
+            gpu_name,
+            fits_full_gpu: false,
+            fit_gpu_layers: 0,
+            total_layers: 0,
             message: format!("{e}"),
+            compatibility_summary: String::new(),
         },
     }
+}
+
+#[cfg(windows)]
+fn query_system_ram_mb() -> Option<(usize, usize)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut st = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+    if ok != 0 {
+        Some((
+            (st.ull_avail_phys / (1024 * 1024)) as usize,
+            (st.ull_total_phys / (1024 * 1024)) as usize,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn query_system_ram_mb() -> Option<(usize, usize)> {
+    Some((8192, 16384))
 }
 
 #[cfg(windows)]

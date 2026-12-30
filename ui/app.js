@@ -25,8 +25,26 @@ async function refreshPreflight() {
   const report = await invoke("run_preflight", { modelPath: null });
   const hw = report.gpu_name
     ? `${report.gpu_name} (${report.vram_total_mb} MB VRAM)`
-    : "CPU AVX2 mode";
+    : `Intel/AMD CPU + ${(report.system_ram_free_mb / 1024).toFixed(1)} GB free RAM`;
   $("sidebarHw").textContent = `${hw}\nDisk free: ${report.free_disk_gb.toFixed(1)} GB`;
+
+  const modeSelect = $("setOffloadMode");
+  const gpuOpt = modeSelect.querySelector('option[value="gpu"]');
+  const hybridOpt = modeSelect.querySelector('option[value="hybrid"]');
+  if (gpuOpt && hybridOpt) {
+    gpuOpt.disabled = !report.cuda_available;
+    hybridOpt.disabled = !report.cuda_available;
+    gpuOpt.textContent = report.cuda_available
+      ? "NVIDIA Dedicated GPU (Default)"
+      : "NVIDIA Dedicated GPU (Not detected)";
+    hybridOpt.textContent = report.cuda_available
+      ? "Hybrid (NVIDIA GPU + RAM/CPU)"
+      : "Hybrid (No NVIDIA GPU)";
+    if (!report.cuda_available) {
+      modeSelect.value = "cpu";
+      $("setNgl").value = 0;
+    }
+  }
 
   const list = $("checksList");
   list.innerHTML = "";
@@ -125,14 +143,47 @@ async function loadSettingsIntoForm() {
 
 async function validateModelField(path) {
   const el = $("modelValidation");
+  const compat = $("modelCompatBox");
   if (!path.trim()) {
     el.textContent = "";
     el.className = "hint";
+    compat.classList.add("hidden");
+    compat.innerHTML = "";
     return;
   }
   const res = await invoke("check_model", { path });
   el.textContent = res.message;
   el.className = `hint ${res.valid ? "ok" : "err"}`;
+
+  if (!res.valid) {
+    compat.classList.add("hidden");
+    compat.innerHTML = "";
+    return;
+  }
+
+  const gpuBadge = !res.cuda_available
+    ? `<span class="badge warn">CPU Only</span>`
+    : res.fits_full_gpu
+      ? `<span class="badge pass">Full GPU (${res.fit_gpu_layers}/${res.total_layers})</span>`
+      : res.fit_gpu_layers > 0
+        ? `<span class="badge warn">Hybrid (${res.fit_gpu_layers}/${res.total_layers} GPU)</span>`
+        : `<span class="badge warn">CPU + RAM</span>`;
+
+  const ramBadge = res.fits_cpu_ram
+    ? `<span class="badge pass">RAM Ready</span>`
+    : `<span class="badge fail">Low RAM</span>`;
+
+  compat.innerHTML = `
+    <div class="compat-row">
+      <span><strong>NVIDIA GPU:</strong> ${res.cuda_available ? (res.gpu_name || "CUDA GPU") : "Not detected"}</span>
+      ${gpuBadge}
+    </div>
+    <div class="compat-row">
+      <span><strong>System RAM + CPU:</strong> ${res.model_size_mb} MB model / ${res.ram_free_mb} MB free</span>
+      ${ramBadge}
+    </div>
+  `;
+  compat.classList.remove("hidden");
 }
 
 function collectSettingsFromForm() {

@@ -22,19 +22,22 @@ fn main() {
                 "libllama_cuda_kernels.a"
             });
 
-            // Target sm_86 (Ampere, e.g. RTX 3050) by default; override with CUDA_ARCH if needed.
-            let arch = env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_86".to_string());
-
-            let status = Command::new(&nvcc_path)
-                .args([
-                    "-O3",
-                    "--use_fast_math",
-                    "-arch",
-                    &arch,
-                    "-c",
-                    "cuda/kernels.cu",
-                    "-o",
-                ])
+            // Compile for NVIDIA RTX 20/30/40/50-series by default; override with CUDA_ARCH if needed.
+            let mut cmd = Command::new(&nvcc_path);
+            cmd.args(["-O3", "--use_fast_math"]);
+            if let Ok(arch) = env::var("CUDA_ARCH") {
+                cmd.args(["-arch", &arch]);
+            } else {
+                cmd.args([
+                    "-gencode=arch=compute_75,code=sm_75",
+                    "-gencode=arch=compute_86,code=sm_86",
+                    "-gencode=arch=compute_89,code=sm_89",
+                    "-gencode=arch=compute_120,code=sm_120",
+                    "-gencode=arch=compute_120,code=compute_120",
+                ]);
+            }
+            let status = cmd
+                .args(["-c", "cuda/kernels.cu", "-o"])
                 .arg(&obj_path)
                 .status()
                 .expect("failed to invoke nvcc");
