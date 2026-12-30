@@ -2,6 +2,69 @@ use std::collections::HashMap;
 
 use crate::gguf::{GgufError, GgufFile};
 
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+    pub tool_calls: Vec<ChatToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn build_tools_system_block(tools: &[ToolDef], tool_choice: Option<&str>) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools {
+        out.push_str(&format!(
+            "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}\n",
+            json_quote(&t.name),
+            json_quote(&t.description),
+            t.parameters_json
+        ));
+    }
+    out.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+    match tool_choice {
+        Some("required") => out.push_str("\nYou MUST call at least one of the provided tools."),
+        Some(name) if name != "auto" && name != "none" => {
+            out.push_str(&format!("\nYou MUST call the `{name}` tool."));
+        }
+        _ => {}
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplate {
     Raw,
@@ -145,18 +208,90 @@ impl Tokenizer {
     }
 
     pub fn format_chat_messages(&self, msgs: &[(&str, &str)]) -> String {
+        let owned: Vec<ChatMessage> = msgs
+            .iter()
+            .map(|&(r, c)| ChatMessage {
+                role: r.to_string(),
+                content: c.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            })
+            .collect();
+        self.format_chat_messages_with_tools(&owned, &[], None)
+    }
+
+    pub fn format_chat_messages_with_tools(
+        &self,
+        msgs: &[ChatMessage],
+        tools: &[ToolDef],
+        tool_choice: Option<&str>,
+    ) -> String {
+        let tools_prompt = if !tools.is_empty() && tool_choice != Some("none") {
+            Some(build_tools_system_block(tools, tool_choice))
+        } else {
+            None
+        };
+
+        let mut normalized: Vec<(String, String)> = Vec::with_capacity(msgs.len() + 1);
+        let mut sys_merged = false;
+        for (idx, m) in msgs.iter().enumerate() {
+            let mut content = m.content.clone();
+            if m.role == "assistant" && !m.tool_calls.is_empty() {
+                for tc in &m.tool_calls {
+                    if !content.is_empty() {
+                        content.push('\n');
+                    }
+                    content.push_str(&format!(
+                        "<tool_call>\n{{\"name\":\"{}\",\"arguments\":{}}}\n</tool_call>",
+                        tc.name.replace('"', "\\\""),
+                        tc.arguments_json
+                    ));
+                }
+            } else if m.role == "tool" {
+                let id_part = m.tool_call_id.as_deref().unwrap_or("call_0");
+                content = format!(
+                    "<tool_response>\n{{\"tool_call_id\":{},\"content\":{}}}\n</tool_response>",
+                    json_quote(id_part),
+                    json_quote(&content)
+                );
+            }
+
+            if idx == 0 && m.role == "system" {
+                if let Some(tp) = &tools_prompt {
+                    if !content.is_empty() {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(tp);
+                    sys_merged = true;
+                }
+            }
+            let role = if m.role == "tool" {
+                "user".to_string()
+            } else {
+                m.role.clone()
+            };
+            normalized.push((role, content));
+        }
+
+        if let Some(tp) = tools_prompt {
+            if !sys_merged {
+                normalized.insert(0, ("system".to_string(), tp));
+            }
+        }
+
         match self.chat_template {
             ChatTemplate::Spark => {
-                let mut sys = "you are a helpful assistant.";
-                if let Some(&(role, content)) = msgs.first() {
+                let mut sys = "you are a helpful assistant.".to_string();
+                let mut start_idx = 0usize;
+                if let Some((role, content)) = normalized.first() {
                     if role == "system" && !content.is_empty() {
-                        sys = content;
+                        sys = content.clone();
+                        start_idx = 1;
                     }
                 }
                 let mut out = format!("<｜start▁of▁sentence｜><|System|>\n{sys}<｜end▁of▁sentence｜>");
-                for (idx, &(role, content)) in msgs.iter().enumerate() {
-                    match role {
-                        "system" if idx == 0 => {}
+                for (role, content) in normalized.iter().skip(start_idx) {
+                    match role.as_str() {
                         "system" => {
                             out.push_str(&format!("<｜start▁of▁sentence｜><|System|>\n{content}<｜end▁of▁sentence｜>"));
                         }
@@ -173,7 +308,7 @@ impl Tokenizer {
             }
             ChatTemplate::ChatMl => {
                 let mut out = String::new();
-                for &(role, content) in msgs {
+                for (role, content) in &normalized {
                     out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
                 }
                 out.push_str("<|im_start|>assistant\n");
@@ -181,18 +316,18 @@ impl Tokenizer {
             }
             ChatTemplate::Llama3 => {
                 let mut out = String::new();
-                for &(role, content) in msgs {
+                for (role, content) in &normalized {
                     out.push_str(&format!("<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"));
                 }
                 out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
                 out
             }
             ChatTemplate::Raw => {
-                if msgs.len() == 1 {
-                    return msgs[0].1.to_string();
+                if normalized.len() == 1 {
+                    return normalized[0].1.clone();
                 }
                 let mut out = String::new();
-                for &(role, content) in msgs {
+                for (role, content) in &normalized {
                     out.push_str(role);
                     out.push_str(": ");
                     out.push_str(content);
@@ -581,4 +716,60 @@ fn decode_gpt2_raw_bytes(piece: &str) -> Vec<u8> {
         }
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_messages_with_tools_and_history() {
+        let tok = Tokenizer {
+            vocab: Vec::new(),
+            token_to_id: HashMap::new(),
+            scores: Vec::new(),
+            merges: HashMap::new(),
+            special_tokens: Vec::new(),
+            bos_id: None,
+            eos_id: None,
+            add_bos_default: false,
+            chat_template: ChatTemplate::ChatMl,
+            is_bpe: false,
+        };
+        let tools = vec![ToolDef {
+            name: "ping".into(),
+            description: "Ping host".into(),
+            parameters_json: r#"{"type":"object"}"#.into(),
+        }];
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Ping localhost".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ChatToolCall {
+                    id: "call_1".into(),
+                    name: "ping".into(),
+                    arguments_json: r#"{"host":"localhost"}"#.into(),
+                }],
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: "ok".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+            },
+        ];
+        let prompt = tok.format_chat_messages_with_tools(&msgs, &tools, Some("auto"));
+        assert!(prompt.contains("<tools>"));
+        assert!(prompt.contains("\"name\":\"ping\""));
+        assert!(prompt.contains("<tool_call>"));
+        assert!(prompt.contains("<tool_response>"));
+        assert!(prompt.contains("\"tool_call_id\":\"call_1\""));
+    }
 }

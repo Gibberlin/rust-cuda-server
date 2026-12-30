@@ -7,7 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::backend::Backend;
 use crate::model::{KvCache, Transformer};
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::tokenizer::{StreamDecoder, Tokenizer};
+use crate::tokenizer::{ChatMessage, ChatToolCall, StreamDecoder, Tokenizer, ToolDef};
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct ServerConfig {
     pub port: u16,
@@ -70,6 +74,22 @@ pub fn serve_with_shutdown(
     Ok(())
 }
 
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
+        || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+        || (port == 80 && (h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost")))
+}
+
+fn is_allowed_origin(origin: &str, port: u16) -> bool {
+    let o = origin.trim().trim_end_matches('/');
+    o.eq_ignore_ascii_case(&format!("http://127.0.0.1:{port}"))
+        || o.eq_ignore_ascii_case(&format!("http://localhost:{port}"))
+        || o.eq_ignore_ascii_case("http://tauri.localhost")
+        || o.eq_ignore_ascii_case("https://tauri.localhost")
+        || o.eq_ignore_ascii_case("tauri://localhost")
+}
+
 fn handle_connection(
     stream: &mut TcpStream,
     model: &Transformer,
@@ -79,44 +99,71 @@ fn handle_connection(
     req_id: u64,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
-    let Some((method, path, body)) = read_http_request(stream)? else {
-        return Ok(());
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let req_data = match read_http_request(stream) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            return write_response(stream, "413 Payload Too Large", "application/json", r#"{"error":"request too large"}"#, None);
+        }
+        Err(e) => return Err(e),
     };
 
-    if method == "OPTIONS" {
-        return write_response(stream, "204 No Content", "text/plain", "");
+    if !req_data.host.as_deref().map_or(false, |h| is_allowed_host(h, cfg.port)) {
+        return write_response(stream, "403 Forbidden", "application/json", r#"{"error":"invalid Host header"}"#, None);
     }
 
-    let path_only = path.split('?').next().unwrap_or(&path);
-
-    match (method.as_str(), path_only) {
-        ("GET", "/") | ("GET", "/index.html") => {
-            write_response(stream, "200 OK", "text/html; charset=utf-8", include_str!("../mcp tester/index.html"))
+    let allowed_origin = match req_data.origin.as_deref() {
+        Some(orig) if is_allowed_origin(orig, cfg.port) => Some(orig.trim().trim_end_matches('/').to_string()),
+        Some(_) => {
+            return write_response(stream, "403 Forbidden", "application/json", r#"{"error":"origin not allowed"}"#, None);
         }
-        ("GET", "/health") => write_response(stream, "200 OK", "application/json", r#"{"status":"ok"}"#),
+        None => None,
+    };
+    let origin_ref = allowed_origin.as_deref();
+
+    if req_data.method == "OPTIONS" {
+        return write_response(stream, "204 No Content", "text/plain", "", origin_ref);
+    }
+
+    let path_only = req_data.path.split('?').next().unwrap_or(&req_data.path);
+
+    match (req_data.method.as_str(), path_only) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            write_response(stream, "200 OK", "text/html; charset=utf-8", include_str!("../assets/mcp.html"), origin_ref)
+        }
+        ("GET", "/health") => write_response(stream, "200 OK", "application/json", r#"{"status":"ok"}"#, origin_ref),
         ("GET", "/v1/models") => {
             let escaped = json_escape(&cfg.model_id);
             let resp = format!(
                 r#"{{"object":"list","data":[{{"id":"{escaped}","object":"model","owned_by":"local"}}]}}"#
             );
-            write_response(stream, "200 OK", "application/json", &resp)
+            write_response(stream, "200 OK", "application/json", &resp, origin_ref)
         }
-        ("POST", "/mcp") => handle_mcp_http(stream, model, tokenizer, backend, cfg, &body),
+        ("POST", "/mcp") => {
+            match handle_mcp_json(&req_data.body, model, tokenizer, backend, cfg) {
+                Some(resp) => write_response(stream, "200 OK", "application/json", &resp, origin_ref),
+                None => write_response(stream, "202 Accepted", "application/json", "{}", origin_ref),
+            }
+        }
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
-            let req = match parse_chat_request(&body, cfg, tokenizer) {
+            let req = match parse_chat_request(&req_data.body, cfg, tokenizer) {
                 Ok(r) => r,
                 Err(msg) => {
                     let err_json = format!(r#"{{"error":{{"message":"{}","type":"invalid_request_error"}}}}"#, json_escape(&msg));
-                    return write_response(stream, "400 Bad Request", "application/json", &err_json);
+                    return write_response(stream, "400 Bad Request", "application/json", &err_json, origin_ref);
                 }
             };
-            run_completion(stream, model, tokenizer, backend, cfg, &req, req_id)
+            run_completion(stream, model, tokenizer, backend, cfg, &req, req_id, origin_ref)
         }
         _ => write_response(
             stream,
             "404 Not Found",
             "application/json",
             r#"{"error":{"message":"not found","type":"not_found"}}"#,
+            origin_ref,
         ),
     }
 }
@@ -145,20 +192,6 @@ pub fn serve_mcp_stdio(
         }
     }
     Ok(())
-}
-
-fn handle_mcp_http(
-    stream: &mut TcpStream,
-    model: &Transformer,
-    tokenizer: &Tokenizer,
-    backend: &dyn Backend,
-    cfg: &ServerConfig,
-    body: &str,
-) -> std::io::Result<()> {
-    match handle_mcp_json(body, model, tokenizer, backend, cfg) {
-        Some(resp) => write_response(stream, "200 OK", "application/json", &resp),
-        None => write_response(stream, "202 Accepted", "application/json", "{}"),
-    }
 }
 
 fn handle_mcp_json(
@@ -253,6 +286,8 @@ struct ChatRequest {
     max_tokens: usize,
     stream: bool,
     sampler: SamplerConfig,
+    tools: Vec<ToolDef>,
+    tool_choice: Option<String>,
 }
 
 fn parse_chat_request(body: &str, cfg: &ServerConfig, tokenizer: &Tokenizer) -> Result<ChatRequest, String> {
@@ -282,10 +317,12 @@ fn parse_chat_request(body: &str, cfg: &ServerConfig, tokenizer: &Tokenizer) -> 
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
 
+    let tools = extract_tools(obj.get("tools"));
+    let tool_choice = extract_tool_choice(obj.get("tool_choice"));
+
     let prompt = if let Some(msgs) = obj.get("messages").and_then(JsonValue::as_array) {
-        let pairs = extract_message_pairs(msgs)?;
-        let refs: Vec<(&str, &str)> = pairs.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
-        tokenizer.format_chat_messages(&refs)
+        let messages = extract_messages(msgs)?;
+        tokenizer.format_chat_messages_with_tools(&messages, &tools, tool_choice.as_deref())
     } else if let Some(p) = obj.get("prompt").and_then(JsonValue::as_str) {
         p.to_string()
     } else {
@@ -297,21 +334,101 @@ fn parse_chat_request(body: &str, cfg: &ServerConfig, tokenizer: &Tokenizer) -> 
         max_tokens,
         stream,
         sampler,
+        tools,
+        tool_choice,
     })
 }
 
-fn extract_message_pairs(msgs: &[JsonValue]) -> Result<Vec<(String, String)>, String> {
+fn extract_tools(val: Option<&JsonValue>) -> Vec<ToolDef> {
+    let Some(arr) = val.and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else { continue };
+        let fn_obj = obj.get("function").and_then(JsonValue::as_object).unwrap_or(obj);
+        let Some(name) = fn_obj.get("name").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let description = fn_obj
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let parameters_json = fn_obj
+            .get("parameters")
+            .map(JsonValue::to_json_string)
+            .unwrap_or_else(|| "{}".to_string());
+        out.push(ToolDef {
+            name: name.to_string(),
+            description,
+            parameters_json,
+        });
+    }
+    out
+}
+
+fn extract_tool_choice(val: Option<&JsonValue>) -> Option<String> {
+    let val = val?;
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    val.as_object()?
+        .get("function")?
+        .as_object()?
+        .get("name")?
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn extract_messages(msgs: &[JsonValue]) -> Result<Vec<ChatMessage>, String> {
     if msgs.is_empty() {
         return Err("`messages` array is empty".to_string());
     }
-    let mut pairs = Vec::with_capacity(msgs.len());
+    let mut out = Vec::with_capacity(msgs.len());
     for msg in msgs {
         let map = msg.as_object().ok_or("each message must be an object")?;
         let role = map.get("role").and_then(JsonValue::as_str).unwrap_or("user").to_string();
         let content = extract_content(map.get("content")).unwrap_or_default();
-        pairs.push((role, content));
+        let tool_call_id = map
+            .get("tool_call_id")
+            .and_then(JsonValue::as_str)
+            .map(|s| s.to_string());
+
+        let mut tool_calls = Vec::new();
+        if let Some(tc_arr) = map.get("tool_calls").and_then(JsonValue::as_array) {
+            for (idx, tc) in tc_arr.iter().enumerate() {
+                let Some(tc_obj) = tc.as_object() else { continue };
+                let id = tc_obj
+                    .get("id")
+                    .and_then(JsonValue::as_str)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("call_hist_{idx}"));
+                let fn_obj = tc_obj.get("function").and_then(JsonValue::as_object).unwrap_or(tc_obj);
+                let Some(name) = fn_obj.get("name").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let arguments_json = match fn_obj.get("arguments") {
+                    Some(JsonValue::String(s)) => s.clone(),
+                    Some(v) => v.to_json_string(),
+                    None => "{}".to_string(),
+                };
+                tool_calls.push(ChatToolCall {
+                    id,
+                    name: name.to_string(),
+                    arguments_json,
+                });
+            }
+        }
+
+        out.push(ChatMessage {
+            role,
+            content,
+            tool_calls,
+            tool_call_id,
+        });
     }
-    Ok(pairs)
+    Ok(out)
 }
 
 fn extract_content(val: Option<&JsonValue>) -> Option<String> {
@@ -331,6 +448,72 @@ fn extract_content(val: Option<&JsonValue>) -> Option<String> {
     None
 }
 
+fn extract_valid_tool_calls(text: &str, tools: &[ToolDef], req_id: u64) -> (String, Vec<ChatToolCall>) {
+    if tools.is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    let mut calls = Vec::new();
+    let mut clean = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(start) = rest.find("<tool_call>") {
+        clean.push_str(&rest[..start]);
+        let after_tag = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after_tag.find("</tool_call>") else {
+            clean.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let inner = after_tag[..end].trim();
+        let mut matched = false;
+        if let Ok(JsonValue::Object(entries)) = parse_json(inner) {
+            let obj = JsonObjectRef(&entries);
+            if let Some(name) = obj.get("name").and_then(JsonValue::as_str) {
+                if tools.iter().any(|t| t.name == name) {
+                    let args_str = match obj.get("arguments") {
+                        Some(JsonValue::String(s)) => {
+                            if parse_json(s).is_ok() { s.clone() } else { "{}".to_string() }
+                        }
+                        Some(v) => v.to_json_string(),
+                        None => "{}".to_string(),
+                    };
+                    calls.push(ChatToolCall {
+                        id: format!("call_{req_id}_{idx}"),
+                        name: name.to_string(),
+                        arguments_json: args_str,
+                    });
+                    idx += 1;
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            clean.push_str(&rest[start..start + "<tool_call>".len() + end + "</tool_call>".len()]);
+        }
+        rest = &after_tag[end + "</tool_call>".len()..];
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+fn format_tool_calls_json(calls: &[ChatToolCall]) -> String {
+    let mut out = String::from("[");
+    for (i, c) in calls.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
+            json_escape(&c.id),
+            json_escape(&c.name),
+            json_escape(&c.arguments_json)
+        ));
+    }
+    out.push(']');
+    out
+}
+
 fn run_completion(
     stream: &mut TcpStream,
     model: &Transformer,
@@ -339,6 +522,7 @@ fn run_completion(
     cfg: &ServerConfig,
     req: &ChatRequest,
     req_id: u64,
+    allowed_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let prompt_tokens = tokenizer.encode(&req.prompt, true);
     let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
@@ -368,13 +552,22 @@ fn run_completion(
     let id = format!("chatcmpl-{req_id}");
     let model_esc = json_escape(&cfg.model_id);
 
+    let tools_active = !req.tools.is_empty() && req.tool_choice.as_deref() != Some("none");
+
     if req.stream {
-        stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        )?;
+        let mut sse_hdr = String::from(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+        );
+        if let Some(orig) = allowed_origin {
+            sse_hdr.push_str(&format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"));
+        }
+        sse_hdr.push_str("\r\n");
+        stream.write_all(sse_hdr.as_bytes())?;
 
         let mut finish_reason = "length";
         let mut decoder = StreamDecoder::new();
+        let mut full_generated = String::new();
+        let mut buffering_tool = false;
         if !logits.is_empty() {
             for _ in 0..req.max_tokens {
                 if pos >= model.cfg.n_ctx {
@@ -387,12 +580,18 @@ fn run_completion(
                 }
                 let piece = decoder.push(tokenizer, next_tok);
                 if !piece.is_empty() {
-                    let chunk = format!(
-                        "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                        json_escape(&piece)
-                    );
-                    stream.write_all(chunk.as_bytes())?;
-                    stream.flush()?;
+                    full_generated.push_str(&piece);
+                    if tools_active && !buffering_tool && full_generated.contains("<tool_call>") {
+                        buffering_tool = true;
+                    }
+                    if !buffering_tool {
+                        let chunk = format!(
+                            "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                            json_escape(&piece)
+                        );
+                        stream.write_all(chunk.as_bytes())?;
+                        stream.flush()?;
+                    }
                 }
 
                 logits = model.forward_token(backend, &mut kv, next_tok, pos);
@@ -401,12 +600,32 @@ fn run_completion(
         }
         let tail = decoder.finish();
         if !tail.is_empty() {
-            let chunk = format!(
-                "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-                json_escape(&tail)
-            );
-            stream.write_all(chunk.as_bytes())?;
+            full_generated.push_str(&tail);
+            if !buffering_tool {
+                let chunk = format!(
+                    "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(&tail)
+                );
+                stream.write_all(chunk.as_bytes())?;
+            }
         }
+
+        if tools_active {
+            let (_, tool_calls) = extract_valid_tool_calls(&full_generated, &req.tools, req_id);
+            if !tool_calls.is_empty() {
+                finish_reason = "tool_calls";
+                for (i, c) in tool_calls.iter().enumerate() {
+                    let tc_chunk = format!(
+                        "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{i},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                        json_escape(&c.id),
+                        json_escape(&c.name),
+                        json_escape(&c.arguments_json)
+                    );
+                    stream.write_all(tc_chunk.as_bytes())?;
+                }
+            }
+        }
+
         let end_chunk = format!(
             "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: [DONE]\n\n"
         );
@@ -438,36 +657,83 @@ fn run_completion(
 
     let prompt_count = prompt_tokens.len();
     let total_tokens = prompt_count + completion_tokens;
-    let resp = format!(
-        "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}",
-        json_escape(&generated)
-    );
-    write_response(stream, "200 OK", "application/json", &resp)
+    let (clean_text, tool_calls) = if tools_active {
+        extract_valid_tool_calls(&generated, &req.tools, req_id)
+    } else {
+        (generated, Vec::new())
+    };
+
+    let resp = if !tool_calls.is_empty() {
+        let content_json = if clean_text.is_empty() {
+            "null".to_string()
+        } else {
+            format!("\"{}\"", json_escape(&clean_text))
+        };
+        let tc_json = format_tool_calls_json(&tool_calls);
+        format!(
+            "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{content_json},\"tool_calls\":{tc_json}}},\"finish_reason\":\"tool_calls\"}}],\"usage\":{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}"
+        )
+    } else {
+        format!(
+            "{{\"id\":\"{id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{model_esc}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{finish_reason}\"}}],\"usage\":{{\"prompt_tokens\":{prompt_count},\"completion_tokens\":{completion_tokens},\"total_tokens\":{total_tokens}}}}}",
+            json_escape(&clean_text)
+        )
+    };
+    write_response(stream, "200 OK", "application/json", &resp, allowed_origin)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, String, String)>> {
+struct RawHttpRequest {
+    method: String,
+    path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    body: String,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<RawHttpRequest>> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(None);
+    }
+    if request_line.len() > MAX_HEADER_BYTES {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "request line too large"));
     }
     let mut parts = request_line.trim_end().split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("/").to_string();
 
     let mut content_length = 0usize;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut header_bytes = request_line.len();
+    let mut header_count = 0usize;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
             break;
+        }
+        header_bytes += header.len();
+        header_count += 1;
+        if header_bytes > MAX_HEADER_BYTES || header_count > MAX_HEADERS {
+            return Err(std::io::Error::new(ErrorKind::InvalidData, "headers too large"));
         }
         let trimmed = header.trim_end();
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, val)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = val.trim().parse().unwrap_or(0);
+            let n = name.trim();
+            let v = val.trim();
+            if n.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().unwrap_or(0);
+                if content_length > MAX_BODY_BYTES {
+                    return Err(std::io::Error::new(ErrorKind::InvalidData, "body too large"));
+                }
+            } else if n.eq_ignore_ascii_case("host") {
+                host = Some(v.to_string());
+            } else if n.eq_ignore_ascii_case("origin") {
+                origin = Some(v.to_string());
             }
         }
     }
@@ -477,12 +743,28 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, 
         reader.read_exact(&mut body_bytes)?;
     }
     let body = String::from_utf8_lossy(&body_bytes).into_owned();
-    Ok(Some((method, path, body)))
+    Ok(Some(RawHttpRequest {
+        method,
+        path,
+        host,
+        origin,
+        body,
+    }))
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    allowed_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cors = match allowed_origin {
+        Some(orig) => format!("Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors}Access-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -545,6 +827,31 @@ impl JsonValue {
         match self {
             Self::Object(entries) => Some(JsonObjectRef(entries)),
             _ => None,
+        }
+    }
+    pub fn to_json_string(&self) -> String {
+        match self {
+            Self::Null => "null".to_string(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Self::Number(n) => {
+                if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n}")
+                }
+            }
+            Self::String(s) => format!("\"{}\"", json_escape(s)),
+            Self::Array(arr) => {
+                let items: Vec<String> = arr.iter().map(JsonValue::to_json_string).collect();
+                format!("[{}]", items.join(","))
+            }
+            Self::Object(entries) => {
+                let items: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("\"{}\":{}", json_escape(k), v.to_json_string()))
+                    .collect();
+                format!("{{{}}}", items.join(","))
+            }
         }
     }
 }
@@ -735,8 +1042,14 @@ mod tests {
             "model": "lslm1-Q8_0",
             "messages": [
                 {"role": "system", "content": "You are helpful."},
-                {"role": "user", "content": "Hello \"world\"\nLine 2"}
+                {"role": "user", "content": "Hello \"world\"\nLine 2"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "22C sunny"}
             ],
+            "tools": [
+                {"type": "function", "function": {"name": "get_weather", "description": "Get weather", "parameters": {"type": "object"}}}
+            ],
+            "tool_choice": "auto",
             "max_tokens": 128,
             "temperature": 0.7,
             "stream": true
@@ -750,13 +1063,50 @@ mod tests {
         let root = parse_json(body).expect("valid json");
         let obj = root.as_object().expect("object");
         let msgs = obj.get("messages").and_then(JsonValue::as_array).expect("messages");
-        let pairs = extract_message_pairs(msgs).expect("pairs");
-        assert_eq!(pairs.len(), 2);
-        assert_eq!(pairs[0].0, "system");
-        assert_eq!(pairs[1].0, "user");
-        assert_eq!(pairs[1].1, "Hello \"world\"\nLine 2");
-        assert_eq!(obj.get("max_tokens").and_then(JsonValue::as_f64), Some(128.0));
-        assert_eq!(obj.get("stream").and_then(JsonValue::as_bool), Some(true));
+        let parsed = extract_messages(msgs).expect("messages");
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].role, "system");
+        assert_eq!(parsed[1].content, "Hello \"world\"\nLine 2");
+        assert_eq!(parsed[2].tool_calls.len(), 1);
+        assert_eq!(parsed[2].tool_calls[0].name, "get_weather");
+        assert_eq!(parsed[3].tool_call_id.as_deref(), Some("call_1"));
+
+        let tools = extract_tools(obj.get("tools"));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_weather");
+        assert_eq!(extract_tool_choice(obj.get("tool_choice")).as_deref(), Some("auto"));
         let _ = cfg;
+    }
+
+    #[test]
+    fn detect_and_validate_tool_calls() {
+        let tools = vec![ToolDef {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters_json: "{}".into(),
+        }];
+        let output = "Thinking...\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}\n</tool_call>";
+        let (clean, calls) = extract_valid_tool_calls(output, &tools, 7);
+        assert_eq!(clean, "Thinking...");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_7_0");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments_json, "{\"path\":\"README.md\"}");
+
+        let bad = "<tool_call>{\"name\":\"unknown_tool\",\"arguments\":{}}</tool_call>";
+        let (_, bad_calls) = extract_valid_tool_calls(bad, &tools, 8);
+        assert!(bad_calls.is_empty());
+    }
+
+    #[test]
+    fn host_and_origin_allowlist() {
+        assert!(is_allowed_host("127.0.0.1:8080", 8080));
+        assert!(is_allowed_host("localhost:8080", 8080));
+        assert!(!is_allowed_host("evil.com:8080", 8080));
+        assert!(!is_allowed_host("127.0.0.1:9999", 8080));
+
+        assert!(is_allowed_origin("http://127.0.0.1:8080", 8080));
+        assert!(is_allowed_origin("http://tauri.localhost", 8080));
+        assert!(!is_allowed_origin("https://evil.example", 8080));
     }
 }

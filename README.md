@@ -112,15 +112,23 @@ Commands inside the `>>> ` prompt:
 ```
 
 ### 3. OpenAI-Compatible HTTP Server (OpenClaw / API Clients)
-Start the server:
+Start the server (use `--ctx 8192` or higher for OpenClaw skills with multi-tool schemas):
 ```powershell
-.\target\release\ferrollama.exe -m models\lslm1-Q8_0.gguf --ngl 20 --serve 8080
+.\target\release\ferrollama.exe -m models\lslm1-Q8_0.gguf --ngl 20 --ctx 8192 --serve 8080
 ```
-Available endpoints on `http://127.0.0.1:8080`:
+Available endpoints on `http://127.0.0.1:8080` (localhost-only with `Host` & origin allowlist protection):
+- `GET /` — Built-in MCP & HTTP tester (`assets/mcp.html`)
 - `GET /health`
 - `GET /v1/models`
-- `POST /v1/chat/completions` (supports `stream: true` and `stream: false`)
+- `POST /v1/chat/completions` (supports `stream: true`/`false`, OpenAI `tools`, `tool_choice`, `tool_calls`, `tool_call_id`, and `finish_reason: "tool_calls"`)
 - `POST /v1/completions`
+- `POST /mcp` (MCP JSON-RPC endpoint)
+
+#### Connecting OpenClaw
+1. Start FerroLlama via the Desktop App or CLI (`--serve 8080 --ctx 8192`).
+2. Configure `openclaw.json` to point at `http://127.0.0.1:8080/v1`:
+   - **What works:** Multi-turn chat, SSE streaming, OpenAI `tools` / `tool_choice` definitions, `<tool_call>` extraction with `finish_reason: "tool_calls"`, and `tool` result messages with `tool_call_id`.
+   - **Model note:** Tool-calling reliability depends on using a GGUF model trained for `<tool_call>` / ChatML function calling (such as Qwen2.5-Instruct or similar).
 
 Example `openclaw.json` provider configuration:
 ```json

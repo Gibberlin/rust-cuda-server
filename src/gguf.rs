@@ -130,14 +130,21 @@ impl GgufFile {
             return Err(GgufError(format!("unsupported GGUF version {version} (expected 3)")));
         }
 
-        let n_tensors = cursor.read_u64()? as usize;
-        let n_kv = cursor.read_u64()? as usize;
+        let n_tensors_u64 = cursor.read_u64()?;
+        let n_kv_u64 = cursor.read_u64()?;
+        let n_tensors = usize::try_from(n_tensors_u64)
+            .map_err(|_| GgufError("tensor count overflows usize".into()))?;
+        let n_kv = usize::try_from(n_kv_u64)
+            .map_err(|_| GgufError("metadata count overflows usize".into()))?;
+        if n_tensors > 1_000_000 || n_kv > 1_000_000 {
+            return Err(GgufError("GGUF header count exceeds safety limit".into()));
+        }
 
-        let mut metadata = HashMap::with_capacity(n_kv);
+        let mut metadata = HashMap::with_capacity(n_kv.min(4096));
         for _ in 0..n_kv {
             let key = cursor.read_string()?;
             let val_type = cursor.read_u32()?;
-            let val = read_metadata_value(&mut cursor, val_type)?;
+            let val = read_metadata_value(&mut cursor, val_type, 0)?;
             metadata.insert(key, val);
         }
 
@@ -145,28 +152,47 @@ impl GgufFile {
             .get("general.alignment")
             .and_then(|v| v.as_usize())
             .unwrap_or(GGUF_DEFAULT_ALIGNMENT);
+        if alignment == 0 || !alignment.is_power_of_two() || alignment > 65536 {
+            return Err(GgufError(format!("invalid GGUF alignment {alignment}")));
+        }
 
-        let mut tensors = HashMap::with_capacity(n_tensors);
+        let mut tensors = HashMap::with_capacity(n_tensors.min(4096));
         for _ in 0..n_tensors {
             let name = cursor.read_string()?;
             let n_dims = cursor.read_u32()? as usize;
+            if n_dims > 8 {
+                return Err(GgufError(format!("too many dimensions ({n_dims}) for tensor {name}")));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
-                dims.push(cursor.read_u64()? as usize);
+                let d = usize::try_from(cursor.read_u64()?)
+                    .map_err(|_| GgufError(format!("dimension overflows usize for {name}")))?;
+                dims.push(d);
             }
             let type_id = cursor.read_u32()?;
             let ggml_type = GgmlType::from_u32(type_id)
                 .ok_or_else(|| GgufError(format!("unsupported tensor type {type_id} for {name}")))?;
-            let offset = cursor.read_u64()? as usize;
+            let offset = usize::try_from(cursor.read_u64()?)
+                .map_err(|_| GgufError(format!("tensor offset overflows usize for {name}")))?;
 
-            let n_elem: usize = dims.iter().copied().product();
+            let mut n_elem: usize = 1;
+            for &d in &dims {
+                n_elem = n_elem
+                    .checked_mul(d)
+                    .ok_or_else(|| GgufError(format!("element count overflow for {name}")))?;
+            }
             let n_bytes = if dims.is_empty() {
                 0
             } else {
-                // GGML quant blocks are aligned along ne[0].
                 let ne0 = dims[0];
-                let rows = n_elem / ne0;
-                rows * ggml_type.row_bytes(ne0)
+                if ne0 == 0 {
+                    0
+                } else {
+                    let rows = n_elem / ne0;
+                    let rb = ggml_type.row_bytes(ne0).map_err(GgufError)?;
+                    rows.checked_mul(rb)
+                        .ok_or_else(|| GgufError(format!("tensor byte size overflow for {name}")))?
+                }
             };
 
             tensors.insert(
@@ -182,7 +208,7 @@ impl GgufFile {
         }
 
         let pos = cursor.pos;
-        let data_offset = align_up(pos, alignment);
+        let data_offset = align_up(pos, alignment)?;
         if data_offset > bytes.len() && n_tensors > 0 {
             return Err(GgufError("GGUF truncated before tensor data".into()));
         }
@@ -198,8 +224,13 @@ impl GgufFile {
     }
 
     pub fn tensor_bytes(&self, info: &TensorInfo) -> Result<&[u8], GgufError> {
-        let start = self.data_offset + info.offset;
-        let end = start + info.n_bytes;
+        let start = self
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| GgufError(format!("tensor {} offset overflow", info.name)))?;
+        let end = start
+            .checked_add(info.n_bytes)
+            .ok_or_else(|| GgufError(format!("tensor {} end offset overflow", info.name)))?;
         let bytes = self.mmap.as_bytes();
         bytes
             .get(start..end)
@@ -215,12 +246,14 @@ impl GgufFile {
 }
 
 #[inline]
-fn align_up(offset: usize, alignment: usize) -> usize {
+fn align_up(offset: usize, alignment: usize) -> Result<usize, GgufError> {
     let rem = offset % alignment;
     if rem == 0 {
-        offset
+        Ok(offset)
     } else {
-        offset + (alignment - rem)
+        offset
+            .checked_add(alignment - rem)
+            .ok_or_else(|| GgufError("alignment offset overflow".into()))
     }
 }
 
@@ -258,13 +291,18 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_string(&mut self) -> Result<String, GgufError> {
-        let len = self.read_u64()? as usize;
+        let len_u64 = self.read_u64()?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| GgufError("string length overflows usize".into()))?;
         let bytes = self.read_exact(len)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| GgufError("invalid UTF-8 string".into()))
     }
 }
 
-fn read_metadata_value(c: &mut Cursor<'_>, ty: u32) -> Result<MetadataValue, GgufError> {
+fn read_metadata_value(c: &mut Cursor<'_>, ty: u32, depth: usize) -> Result<MetadataValue, GgufError> {
+    if depth > 16 {
+        return Err(GgufError("GGUF metadata nesting depth exceeded".into()));
+    }
     match ty {
         0 => Ok(MetadataValue::Uint8(c.read_u8()?)),
         1 => Ok(MetadataValue::Int8(c.read_u8()? as i8)),
@@ -277,10 +315,15 @@ fn read_metadata_value(c: &mut Cursor<'_>, ty: u32) -> Result<MetadataValue, Ggu
         8 => Ok(MetadataValue::String(c.read_string()?)),
         9 => {
             let elem_ty = c.read_u32()?;
-            let len = c.read_u64()? as usize;
+            let len_u64 = c.read_u64()?;
+            let len = usize::try_from(len_u64)
+                .map_err(|_| GgufError("array length overflows usize".into()))?;
+            if len > 10_000_000 {
+                return Err(GgufError(format!("GGUF array length {len} exceeds safety limit")));
+            }
             let mut items = Vec::with_capacity(len.min(65536));
             for _ in 0..len {
-                items.push(read_metadata_value(c, elem_ty)?);
+                items.push(read_metadata_value(c, elem_ty, depth + 1)?);
             }
             Ok(MetadataValue::Array(items))
         }
@@ -288,5 +331,23 @@ fn read_metadata_value(c: &mut Cursor<'_>, ty: u32) -> Result<MetadataValue, Ggu
         11 => Ok(MetadataValue::Int64(c.read_u64()? as i64)),
         12 => Ok(MetadataValue::Float64(f64::from_bits(c.read_u64()?))),
         _ => Err(GgufError(format!("unknown GGUF metadata type {ty}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::GgmlType;
+
+    #[test]
+    fn gguf_guards_and_quant_row_bytes() {
+        assert_eq!(align_up(33, 32).unwrap(), 64);
+        assert!(align_up(usize::MAX, 32).is_err());
+
+        let mut c = Cursor::new(&[0u8; 8]);
+        assert!(read_metadata_value(&mut c, 0, 17).is_err());
+
+        assert_eq!(GgmlType::Q4_0.row_bytes(32).unwrap(), 18);
+        assert!(GgmlType::Q4_0.row_bytes(33).is_err());
     }
 }

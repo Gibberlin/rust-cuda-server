@@ -158,7 +158,7 @@ impl<'a> Transformer<'a> {
             .get(&format!("{arch}.context_length"))
             .and_then(|v| v.as_usize())
             .unwrap_or(2048);
-        let n_ctx = n_ctx_override.unwrap_or(n_ctx_train.min(4096));
+        let n_ctx = n_ctx_override.unwrap_or(n_ctx_train.min(8192));
         let rms_eps = gguf
             .metadata
             .get(&format!("{arch}.attention.layer_norm_rms_epsilon"))
@@ -659,8 +659,18 @@ fn tensor_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<TensorView<'a>, Ggu
 }
 
 fn embed_row(emb: &TensorView<'_>, row: usize, dst: &mut [f32]) {
-    let row_bytes = emb.ty.row_bytes(emb.cols);
-    let slice = &emb.data[row * row_bytes..(row + 1) * row_bytes];
+    let Ok(row_bytes) = emb.ty.row_bytes(emb.cols) else {
+        return;
+    };
+    let Some(start) = row.checked_mul(row_bytes) else {
+        return;
+    };
+    let Some(end) = start.checked_add(row_bytes) else {
+        return;
+    };
+    let Some(slice) = emb.data.get(start..end) else {
+        return;
+    };
     read_f32_slice(slice, emb.ty, dst);
 }
 

@@ -73,7 +73,9 @@ impl Backend for CpuAvx2Backend {
     fn matvec(&self, w: &TensorView<'_>, x: &[f32], y: &mut [f32]) {
         assert_eq!(w.cols, x.len());
         assert_eq!(w.rows, y.len());
-        let row_bytes = w.ty.row_bytes(w.cols);
+        let Ok(row_bytes) = w.ty.row_bytes(w.cols) else {
+            return;
+        };
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)

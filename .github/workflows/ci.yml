@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        os: [ windows-latest, ubuntu-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check core crate
+        run: cargo check -p ferrollama --all-targets
+      - name: Run unit tests
+        run: cargo test -p ferrollama
+      - name: Build release binary (CPU fallback)
+        run: cargo build -p ferrollama --release

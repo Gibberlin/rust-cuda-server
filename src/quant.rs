@@ -44,10 +44,14 @@ impl GgmlType {
         }
     }
 
-    pub fn row_bytes(self, n_elem: usize) -> usize {
+    pub fn row_bytes(self, n_elem: usize) -> Result<usize, String> {
         let bs = self.block_size();
-        assert!(n_elem % bs == 0, "element count {n_elem} not divisible by block size {bs}");
-        (n_elem / bs) * self.type_size()
+        if n_elem % bs != 0 {
+            return Err(format!("element count {n_elem} not divisible by block size {bs}"));
+        }
+        (n_elem / bs)
+            .checked_mul(self.type_size())
+            .ok_or_else(|| format!("row_bytes overflow for {n_elem} elements"))
     }
 }
 
