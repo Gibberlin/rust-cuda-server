@@ -371,6 +371,7 @@ impl<'a> Transformer<'a> {
         let gpu_ws = if cuda.is_some()
             && gpu_layers_loaded == n_layers
             && output.gpu.is_some()
+            && cfg.n_ctx <= 12000
             && !cfg.rmsnorm_unit_offset
             && cfg.final_logit_softcap.is_none()
             && matches!(cfg.arch.as_str(), "llama" | "qwen2" | "spark2_5")
@@ -418,6 +419,9 @@ impl<'a> Transformer<'a> {
         pos: usize,
         need_logits: bool,
     ) -> Vec<f32> {
+        if pos >= self.cfg.n_ctx {
+            return Vec::new();
+        }
         let d = self.cfg.n_embd;
         let q_dim = self.cfg.n_head * self.cfg.head_dim;
         let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
@@ -431,7 +435,7 @@ impl<'a> Transformer<'a> {
         }
 
         if let (Some(cuda), Some(ws_mutex)) = (&self.cuda, &self.gpu_ws) {
-            let ws = ws_mutex.lock().unwrap();
+            let ws = ws_mutex.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(logits) = self.forward_token_gpu(cuda, &ws, &x, pos, need_logits) {
                 return logits;
             }
@@ -573,6 +577,9 @@ impl<'a> Transformer<'a> {
     ) -> Option<Vec<f32>> {
         if !ws.d_x.upload_f32(x_host) {
             return None;
+        }
+        if pos >= self.cfg.n_ctx {
+            return Some(Vec::new());
         }
         let d = self.cfg.n_embd;
         let q_dim = self.cfg.n_head * self.cfg.head_dim;
@@ -831,20 +838,23 @@ fn read_f32_slice(src: &[u8], ty: GgmlType, dst: &mut [f32]) {
     match ty {
         GgmlType::F32 => {
             for (i, d) in dst.iter_mut().enumerate() {
-                let b = &src[i * 4..(i + 1) * 4];
-                *d = f32::from_le_bytes(b.try_into().unwrap());
+                if let Some(b) = src.get(i * 4..(i + 1) * 4) {
+                    *d = f32::from_le_bytes(b.try_into().unwrap());
+                }
             }
         }
         GgmlType::F16 => {
             for (i, d) in dst.iter_mut().enumerate() {
-                let b = &src[i * 2..(i + 1) * 2];
-                *d = f16_to_f32(u16::from_le_bytes(b.try_into().unwrap()));
+                if let Some(b) = src.get(i * 2..(i + 1) * 2) {
+                    *d = f16_to_f32(u16::from_le_bytes(b.try_into().unwrap()));
+                }
             }
         }
         GgmlType::BF16 => {
             for (i, d) in dst.iter_mut().enumerate() {
-                let b = &src[i * 2..(i + 1) * 2];
-                *d = bf16_to_f32(u16::from_le_bytes(b.try_into().unwrap()));
+                if let Some(b) = src.get(i * 2..(i + 1) * 2) {
+                    *d = bf16_to_f32(u16::from_le_bytes(b.try_into().unwrap()));
+                }
             }
         }
         GgmlType::Q4_0 => dequantize_row_q4_0(src, dst),

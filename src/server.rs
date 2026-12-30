@@ -60,7 +60,7 @@ pub fn serve_with_shutdown(
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 req_counter += 1;
-                if let Err(e) = handle_connection(&mut stream, model, tokenizer, backend, cfg, req_counter) {
+                if let Err(e) = handle_connection(&mut stream, model, tokenizer, backend, cfg, req_counter, shutdown) {
                     on_log(&format!("request error: {e}"));
                 }
             }
@@ -97,6 +97,7 @@ fn handle_connection(
     backend: &dyn Backend,
     cfg: &ServerConfig,
     req_id: u64,
+    shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -169,7 +170,7 @@ fn handle_connection(
                     return write_response(stream, "400 Bad Request", "application/json", &err_json, origin_ref);
                 }
             };
-            run_completion(stream, model, tokenizer, backend, cfg, &req, req_id, origin_ref)
+            run_completion(stream, model, tokenizer, backend, cfg, &req, req_id, origin_ref, shutdown)
         }
         _ => write_response(
             stream,
@@ -536,6 +537,7 @@ fn run_completion(
     req: &ChatRequest,
     req_id: u64,
     allowed_origin: Option<&str>,
+    shutdown: &AtomicBool,
 ) -> std::io::Result<()> {
     let prompt_tokens = tokenizer.encode(&req.prompt, true);
     let kv_dim = model.cfg.n_head_kv * model.cfg.head_dim;
@@ -550,6 +552,15 @@ fn run_completion(
     let mut logits = Vec::new();
     let total_prompt = prompt_tokens.len();
     for (idx, &tok) in prompt_tokens.iter().enumerate() {
+        if shutdown.load(Ordering::Relaxed) {
+            return write_response(
+                stream,
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"error":{"message":"server stopping or restarting","type":"server_aborted"}}"#,
+                allowed_origin,
+            );
+        }
         if pos >= model.cfg.n_ctx {
             break;
         }
@@ -583,6 +594,10 @@ fn run_completion(
         let mut buffering_tool = false;
         if !logits.is_empty() {
             for _ in 0..req.max_tokens {
+                if shutdown.load(Ordering::Relaxed) {
+                    finish_reason = "stop";
+                    break;
+                }
                 if pos >= model.cfg.n_ctx {
                     break;
                 }
@@ -652,6 +667,10 @@ fn run_completion(
     let mut decoder = StreamDecoder::new();
     if !logits.is_empty() {
         for _ in 0..req.max_tokens {
+            if shutdown.load(Ordering::Relaxed) {
+                finish_reason = "stop";
+                break;
+            }
             if pos >= model.cfg.n_ctx {
                 break;
             }

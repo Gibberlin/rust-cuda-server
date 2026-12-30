@@ -7,6 +7,7 @@ let currentSettings = null;
 let currentStatus = null;
 let lastLogsText = "";
 let isStreamingChat = false;
+let activeChatAbort = null;
 const chatHistory = [];
 
 function switchView(name) {
@@ -306,6 +307,7 @@ $("btnSaveSettings").addEventListener("click", async () => {
 });
 
 $("btnSaveRestart").addEventListener("click", async () => {
+  if (activeChatAbort) activeChatAbort.abort();
   try {
     currentSettings = await invoke("save_app_settings", { settings: collectSettingsFromForm() });
     const started = await startOrRestartWithChoice("restart_server");
@@ -334,11 +336,17 @@ $("btnStart").addEventListener("click", async () => {
 });
 
 $("btnStop").addEventListener("click", async () => {
+  if (activeChatAbort) activeChatAbort.abort();
+  $("btnStop").disabled = true;
+  $("btnRestart").disabled = true;
   await invoke("stop_server");
   await refreshStatusAndLogs();
 });
 
 $("btnRestart").addEventListener("click", async () => {
+  if (activeChatAbort) activeChatAbort.abort();
+  $("btnStop").disabled = true;
+  $("btnRestart").disabled = true;
   await startOrRestartWithChoice("restart_server");
   await refreshStatusAndLogs();
 });
@@ -398,10 +406,13 @@ async function sendTestChat() {
   chatHistory.push({ role: "user", content: text });
 
   isStreamingChat = true;
+  if (activeChatAbort) activeChatAbort.abort();
+  activeChatAbort = new AbortController();
   try {
     const res = await fetch(`http://127.0.0.1:${currentStatus.port}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: activeChatAbort.signal,
       body: JSON.stringify({
         model: currentStatus.model_id || "local-model",
         messages: chatHistory,
@@ -452,8 +463,13 @@ async function sendTestChat() {
     container.scrollTop = container.scrollHeight;
     chatHistory.push({ role: "assistant", content: full });
   } catch (err) {
-    botEl.textContent = `Error: ${err.message}`;
+    if (err.name === "AbortError") {
+      botEl.textContent = (botEl.textContent === "..." ? "" : botEl.textContent + "\n") + "[Stopped by user]";
+    } else {
+      botEl.textContent = `Error: ${err.message}`;
+    }
   } finally {
+    activeChatAbort = null;
     isStreamingChat = false;
   }
 }
