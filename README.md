@@ -4,7 +4,7 @@
 
 # FerroLlama
 
-Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring an interactive CLI (`ollama`-style), an OpenAI-compatible HTTP server (compatible with OpenClaw), and an x86_64 AVX2 CPU fallback.
+Focused, zero-dependency **Rust + CUDA** local LLM inference engine and **Tauri v2 Windows desktop app** (`LLAMA.CPP IN RUST`) for GGUF models—featuring a GPU-resident CUDA forward pass, Intel/AMD x86_64 CPU + System RAM fallback, an interactive CLI (`ollama`-style), an OpenAI-compatible HTTP server, and an MCP (Model Context Protocol) endpoint.
 
 ## Features
 
@@ -14,16 +14,19 @@ Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring
    - `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` block layouts matching `ggml-common.h`.
 2. **Tokenizer + sampler** (`src/tokenizer.rs`, `src/sampler.rs`):
    - Reads `tokenizer.ggml.tokens`, `tokenizer.ggml.scores`, `tokenizer.ggml.merges`, and BOS/EOS IDs directly from GGUF metadata.
-   - Temperature, Top-K, Top-P, Min-P, and xorshift64 sampling.
-3. **Transformer forward pass + KV cache** (`src/model.rs`):
-   - Decoder-only LLaMA / Qwen2 / Spark2.5 architectures: RMSNorm, full & partial RoPE, Grouped-Query Attention (GQA), Sliding Window Attention (SWA), per-head attention gate (`attn_gate`), fused `attn_qkv` or separate `attn_q`/`k`/`v`, SwiGLU MLP, and F16 KV cache.
-   - Layer-level `--ngl` split plan for hybrid RAM/VRAM offloading (useful on 4 GB VRAM GPUs like RTX 3050).
-4. **CUDA kernels + x86_64 AVX2 CPU fallback** (`cuda/kernels.cu`, `src/backend/`):
-   - Focused CUDA kernels (`rmsnorm_f32`, `rope_f32`, `matvec_q4_0_f32`, `matvec_q8_0_f32`, `matvec_f16_f32`, `silu_mul_f32`, `add_residual_f32`, `kv_cache_update_f16`, `flash_decode_gqa_f32`).
-   - Runtime-detected x86_64 AVX2 + FMA CPU fallback that builds and runs without `nvcc`.
-5. **Interactive CLI & OpenAI-compatible HTTP server** (`src/main.rs`, `src/server.rs`):
+   - Temperature, Top-K, Top-P, Min-P, repeat penalty, and xorshift64 sampling.
+3. **GPU-Resident Transformer & Hybrid Offload** (`src/model.rs`):
+   - Decoder-only LLaMA / Qwen2 / Spark2.5 architectures: RMSNorm, full & partial RoPE, Grouped-Query Attention (GQA), Sliding Window Attention (SWA), per-head attention gate (`attn_gate`), fused `attn_qkv` or separate `attn_q`/`k`/`v`, SwiGLU/GeLU MLP, and F16 KV cache.
+   - Full GPU-resident forward pass on CUDA (`d_x`, `d_kv_cache`, `rmsnorm`, `rope`, `flash_decode_gqa`, `silu_mul`, `add_residual`) plus layer-level `--ngl` split for hybrid VRAM/System RAM offloading.
+4. **Multi-Arch NVIDIA CUDA + Universal x86_64 CPU Fallback** (`cuda/kernels.cu`, `src/backend/`):
+   - CUDA kernels for `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, and `Q6_K` compiled into a multi-architecture fatbin (`sm_75`, `sm_86`, `sm_89`, `sm_120` + `compute_120` PTX) supporting **NVIDIA RTX 20, 30, 40, and 50 series** GPUs.
+   - Runtime-detected **Intel/AMD x86_64 AVX2 + FMA** CPU backend with automatic `cpu-scalar` fallback—runs out-of-the-box on PCs without an NVIDIA GPU.
+5. **Desktop GUI (`ferrollama-desktop`) & NSIS Installer** (`src-tauri/`, `ui/`):
+   - Zero-npm Vanilla HTML/CSS/JS Tauri v2 desktop app packaged as a standard Windows installer (`FerroLlama_0.1.0_x64-setup.exe`).
+   - Pre-flight hardware & disk checks, automatic NVIDIA GPU vs. System RAM + CPU detection, model compatibility badges when browsing `.gguf` files, VRAM overflow offload prompt (Hybrid vs. Full RAM/CPU), system tray controls, single-instance lock, and persistent `%APPDATA%\ferrollama\config.json` settings.
+6. **CLI, OpenAI HTTP Server & MCP Endpoint** (`src/main.rs`, `src/server.rs`):
    - Multi-turn `>>> ` interactive REPL with `/clear`, `/help`, and `/exit`.
-   - Zero-dependency HTTP server (`--serve <port>`) exposing `GET /v1/models`, `GET /health`, and `POST /v1/chat/completions` (streaming SSE and non-streaming JSON).
+   - Zero-dependency HTTP server (`--serve <port>`) exposing `GET /`, `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (SSE streaming & JSON), `POST /v1/completions`, and `POST /mcp` (plus `--mcp` stdio mode).
 
 ---
 
@@ -48,19 +51,25 @@ Focused, zero-dependency Rust + CUDA inference engine for GGUF models, featuring
 ### Not Supported
 - **Other Quantizations:** `Q2_K`, `Q3_K_*`, `Q5_K_*`, `Q4_1`, `Q5_0`, `Q5_1`, and `IQ*` / `TQ*` formats (e.g. `IQ4_XS`, `IQ3_M`).
 - **Other Architectures:** Mixture-of-Experts (MoE) models, encoder-decoder / BERT models, Mamba / SSM hybrids, and vision/multimodal projectors (`mmproj`).
-- **Note on CUDA vs CPU:** `Q4_K`, `Q6_K`, and `BF16` run on the CPU AVX2/scalar path; CUDA kernels target `F16`, `Q4_0`, and `Q8_0`.
+- **Note on Hardware Support:**
+  - **NVIDIA GPUs (CUDA):** Supports **RTX 20, 30, 40, and 50 series** (`sm_75`, `sm_86`, `sm_89`, `sm_120`). CUDA 13.5 dropped `sm_61` (GTX 10-series Pascal), which automatically runs on System RAM + CPU unless built with CUDA 12.x (`CUDA_ARCH=sm_61`).
+  - **CPU-Only / Intel & AMD:** Runs on any x86_64 CPU via AVX2+FMA or scalar fallback with zero CUDA requirement at runtime.
 
-### Windows
+### Windows (Building from Source)
 - **Visual Studio 2022** (or **Build Tools for Visual Studio 2022**) with the **Desktop development with C++** workload:
   - MSVC v143 C++ x64/x86 build tools (`cl.exe`, `link.exe`, `lib.exe`)
   - Windows 10/11 SDK (`kernel32.lib`)
 - **Optional — NVIDIA CUDA Toolkit** (for GPU acceleration):
   - Required only when building with `--features cuda`.
   - If using the CUDA installer on Windows and **Nsight Visual Studio Edition** fails, choose **Custom (Advanced)** and uncheck `Nsight Visual Studio Edition` — only **`nvcc`**, **`CUDART`** (Runtime + Development), and **`CRT Development`** are needed (~1–2 GB installed; keep ~10–15 GB free on `C:` for installer staging).
-  - Default GPU target in `build.rs` is `sm_86` (Ampere, e.g. RTX 3050). Override before building if needed:
+  - Default `build.rs` compiles a multi-arch fatbin (`sm_75`, `sm_86`, `sm_89`, `sm_120`, `compute_120`). Override to a single architecture if needed:
     ```powershell
     $env:CUDA_ARCH = "sm_89" # e.g. Ada Lovelace (RTX 40-series)
     ```
+- **Optional — Tauri CLI** (only for building the desktop `.exe` / NSIS installer):
+  ```powershell
+  cargo install tauri-cli --version "^2.0"
+  ```
 
 ### Linux / macOS
 - Standard C/C++ build tools (`cc`, `ar`).
@@ -163,12 +172,16 @@ Example `openclaw.json` provider configuration:
 ## Build & Test
 
 ```powershell
-# Run unit tests
-cargo test
+# Run workspace unit tests (with CUDA)
+cargo test --workspace --features cuda
 
-# Build CPU-only release binary (AVX2 + FMA fallback)
+# Build CPU-only release CLI binary (AVX2 + FMA fallback)
 cargo build --release
 
-# Build with CUDA support (requires nvcc + MSVC on Windows)
+# Build CLI binary with CUDA support (requires nvcc + MSVC on Windows)
 cargo build --release --features cuda
+
+# Build Windows Desktop App & NSIS Installer (target\release\bundle\nsis\FerroLlama_0.1.0_x64-setup.exe)
+Set-Location src-tauri
+cargo tauri build -- --features cuda
 ```
