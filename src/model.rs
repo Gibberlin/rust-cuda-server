@@ -105,6 +105,9 @@ impl KvCache {
 pub struct GpuLayerNorms {
     pub attn_norm: GpuBuffer,
     pub ffn_norm: GpuBuffer,
+    pub bq: Option<GpuBuffer>,
+    pub bk: Option<GpuBuffer>,
+    pub bv: Option<GpuBuffer>,
 }
 
 pub struct GpuWorkspace {
@@ -377,9 +380,6 @@ impl<'a> Transformer<'a> {
             && matches!(cfg.arch.as_str(), "llama" | "qwen2" | "spark2_5")
             && layers.iter().all(|l| {
                 l.on_gpu
-                    && l.bq.is_none()
-                    && l.bk.is_none()
-                    && l.bv.is_none()
                     && l.q_norm.is_none()
                     && l.k_norm.is_none()
                     && l.attn_post_norm.is_none()
@@ -603,6 +603,16 @@ impl<'a> Transformer<'a> {
                 }
             }
 
+            if let Some(bq) = &norms.bq {
+                cuda.add_residual_gpu(&ws.d_q, bq, q_dim);
+            }
+            if let Some(bk) = &norms.bk {
+                cuda.add_residual_gpu(&ws.d_k, bk, kv_dim);
+            }
+            if let Some(bv) = &norms.bv {
+                cuda.add_residual_gpu(&ws.d_v, bv, kv_dim);
+            }
+
             cuda.rope_gpu(&ws.d_q, self.cfg.n_head, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base, neox);
             cuda.rope_gpu(&ws.d_k, self.cfg.n_head_kv, self.cfg.head_dim, layer.rope_dim, pos, layer.rope_freq_base, neox);
             cuda.kv_update_gpu(&ws.k_cache[l], &ws.v_cache[l], &ws.d_k, &ws.d_v, pos, kv_dim);
@@ -718,7 +728,22 @@ fn build_gpu_workspace(
         let attn_norm = GpuBuffer::from_f32(&tmp)?;
         read_f32_slice(layer.ffn_norm, layer.ffn_norm_ty, &mut tmp);
         let ffn_norm = GpuBuffer::from_f32(&tmp)?;
-        layer_norms.push(GpuLayerNorms { attn_norm, ffn_norm });
+        let upload_bias = |b: &Option<TensorView<'_>>, len: usize| -> Option<GpuBuffer> {
+            let tv = b.as_ref()?;
+            let mut buf = vec![0.0f32; len];
+            read_f32_slice(tv.data, tv.ty, &mut buf);
+            GpuBuffer::from_f32(&buf)
+        };
+        let bq = if layer.bq.is_some() { Some(upload_bias(&layer.bq, q_dim)?) } else { None };
+        let bk = if layer.bk.is_some() { Some(upload_bias(&layer.bk, kv_dim)?) } else { None };
+        let bv = if layer.bv.is_some() { Some(upload_bias(&layer.bv, kv_dim)?) } else { None };
+        layer_norms.push(GpuLayerNorms {
+            attn_norm,
+            ffn_norm,
+            bq,
+            bk,
+            bv,
+        });
         k_cache.push(GpuBuffer::zeros(kv_bytes)?);
         v_cache.push(GpuBuffer::zeros(kv_bytes)?);
     }

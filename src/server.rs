@@ -2,6 +2,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::backend::Backend;
@@ -31,7 +32,7 @@ pub fn model_id_from_path(path: &str) -> String {
 pub fn serve(
     model: &Transformer,
     tokenizer: &Tokenizer,
-    backend: &dyn Backend,
+    backend: &(dyn Backend + Sync),
     cfg: &ServerConfig,
 ) -> std::io::Result<()> {
     let never_stop = AtomicBool::new(false);
@@ -41,10 +42,10 @@ pub fn serve(
 pub fn serve_with_shutdown(
     model: &Transformer,
     tokenizer: &Tokenizer,
-    backend: &dyn Backend,
+    backend: &(dyn Backend + Sync),
     cfg: &ServerConfig,
     shutdown: &AtomicBool,
-    on_log: &dyn Fn(&str),
+    on_log: &(dyn Fn(&str) + Sync),
 ) -> std::io::Result<()> {
     let addr = format!("127.0.0.1:{}", cfg.port);
     let listener = TcpListener::bind(&addr)?;
@@ -54,24 +55,58 @@ pub fn serve_with_shutdown(
     on_log(&format!("  API  http://{addr}/v1/chat/completions"));
     on_log(&format!("  GET  http://{addr}/v1/models"));
 
+    let inference_lock = Mutex::new(());
     let mut req_counter: u64 = 0;
-    while !shutdown.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                req_counter += 1;
-                if let Err(e) = handle_connection(&mut stream, model, tokenizer, backend, cfg, req_counter, shutdown) {
-                    on_log(&format!("request error: {e}"));
+    std::thread::scope(|scope| {
+        while !shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    req_counter += 1;
+                    let req_id = req_counter;
+                    let lock_ref = &inference_lock;
+                    scope.spawn(move || {
+                        if let Err(e) = handle_connection(
+                            &mut stream,
+                            model,
+                            tokenizer,
+                            backend,
+                            cfg,
+                            req_id,
+                            shutdown,
+                            lock_ref,
+                        ) {
+                            on_log(&format!("request error: {e}"));
+                        }
+                    });
                 }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => on_log(&format!("accept error: {e}")),
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => on_log(&format!("accept error: {e}")),
         }
-    }
+    });
     on_log("Server stopped.");
     Ok(())
+}
+
+fn acquire_inference_guard<'a>(
+    lock: &'a Mutex<()>,
+    shutdown: &AtomicBool,
+) -> Option<std::sync::MutexGuard<'a, ()>> {
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return None;
+        }
+        match lock.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 fn is_allowed_host(host: &str, port: u16) -> bool {
@@ -98,6 +133,7 @@ fn handle_connection(
     cfg: &ServerConfig,
     req_id: u64,
     shutdown: &AtomicBool,
+    inference_lock: &Mutex<()>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -157,6 +193,15 @@ fn handle_connection(
             write_response(stream, "200 OK", "application/json", &resp, origin_ref)
         }
         ("POST", "/mcp") => {
+            let Some(_guard) = acquire_inference_guard(inference_lock, shutdown) else {
+                return write_response(
+                    stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    r#"{"error":{"message":"server stopping or restarting","type":"server_aborted"}}"#,
+                    origin_ref,
+                );
+            };
             match handle_mcp_json(&req_data.body, model, tokenizer, backend, cfg) {
                 Some(resp) => write_response(stream, "200 OK", "application/json", &resp, origin_ref),
                 None => write_response(stream, "202 Accepted", "application/json", "{}", origin_ref),
@@ -169,6 +214,15 @@ fn handle_connection(
                     let err_json = format!(r#"{{"error":{{"message":"{}","type":"invalid_request_error"}}}}"#, json_escape(&msg));
                     return write_response(stream, "400 Bad Request", "application/json", &err_json, origin_ref);
                 }
+            };
+            let Some(_guard) = acquire_inference_guard(inference_lock, shutdown) else {
+                return write_response(
+                    stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    r#"{"error":{"message":"server stopping or restarting","type":"server_aborted"}}"#,
+                    origin_ref,
+                );
             };
             run_completion(stream, model, tokenizer, backend, cfg, &req, req_id, origin_ref, shutdown)
         }
