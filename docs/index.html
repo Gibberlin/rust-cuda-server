@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FerroLlama — LLAMA.CPP IN RUST</title>
+  <meta name="description" content="Fast, native Rust + CUDA local LLM inference engine and Windows desktop app for GGUF models." />
+  <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&family=Montserrat:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="navbar">
+    <div class="container nav-inner">
+      <a class="nav-logo" href="#">
+        <img src="logo-horizontal.png" alt="FerroLlama" />
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#support">Hardware &amp; Models</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="#openclaw">OpenClaw &amp; API</a>
+        <a href="https://github.com/Gibberlin/rust-cuda-server" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <img class="hero-banner" src="logo-hero.png" alt="FerroLlama — LLAMA.CPP IN RUST" />
+        <div class="eyebrow">Native Rust + CUDA GGUF Engine</div>
+        <h1>Local LLM inference without Python, Node.js, or bloat.</h1>
+        <p>
+          FerroLlama runs GGUF models locally on dedicated NVIDIA GPUs or Intel/AMD CPUs—with a
+          zero-dependency Rust core, GPU-resident CUDA kernels, a Tauri v2 Windows desktop app,
+          and an OpenAI + MCP compatible HTTP server.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="https://github.com/Gibberlin/rust-cuda-server/releases" target="_blank" rel="noopener">
+            Download Windows Installer (.exe)
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/Gibberlin/rust-cuda-server" target="_blank" rel="noopener">
+            View Source on GitHub
+          </a>
+        </div>
+        <div class="meta-strip">
+          <span>Zero External Dependencies (Core)</span>
+          <span>RTX 20 / 30 / 40 / 50 CUDA</span>
+          <span>Intel &amp; AMD x86_64 Fallback</span>
+          <span>OpenAI API + MCP + Tool Calling</span>
+          <span>MIT Licensed</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <h2>Engineered for Local Speed</h2>
+        <p class="section-sub">
+          Everything needed to load, run, and serve quantized GGUF models cleanly from a single installer or CLI binary.
+        </p>
+        <div class="grid-3">
+          <div class="card">
+            <h3>Zero-Copy GGUF Loader</h3>
+            <p>
+              Memory-mapped GGUF v3 parser with checked size/offset math, alignment guards, and nesting-depth protection across <code>F32</code>, <code>F16</code>, <code>BF16</code>, <code>Q8_0</code>, <code>Q4_0</code>, <code>Q4_K</code>, and <code>Q6_K</code>.
+            </p>
+          </div>
+          <div class="card">
+            <h3>GPU-Resident CUDA Pass</h3>
+            <p>
+              Runs RMSNorm, Q/K/V biases, fused QKV, NeoX &amp; partial RoPE, FP16 KV cache, GQA Flash-Decode with sliding window, attention gates, SiLU/GeLU, and residual adds directly in VRAM.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Automatic Hybrid Offload</h3>
+            <p>
+              Detects dedicated NVIDIA GPUs automatically. When a model exceeds VRAM, prompts you to offload excess layers or the entire model to System RAM + CPU.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Tauri v2 Desktop App</h3>
+            <p>
+              Pre-flight hardware &amp; disk checks, live VRAM &amp; RAM compatibility badges when browsing models, system tray controls, single-instance lock, and persistent <code>config.json</code>.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Concurrent Local API</h3>
+            <p>
+              Multi-threaded localhost server exposing <code>/v1/chat/completions</code> (SSE streaming), <code>/v1/completions</code>, <code>/v1/models</code>, <code>/props</code>, <code>/slots</code>, <code>/health</code>, and <code>/mcp</code>.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Hardened &amp; Failsafe</h3>
+            <p>
+              Strict <code>Host</code> and origin allowlist (no wildcard CORS), header/body size limits, read/write timeouts, panic recovery, and instant abort on Stop or Restart.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="support" class="section">
+      <div class="container">
+        <h2>Hardware &amp; Model Compatibility</h2>
+        <p class="section-sub">
+          One installer covers both NVIDIA GPU rigs and CPU-only laptops with automatic hardware detection.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Supported</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>NVIDIA GPUs (CUDA 13.5 fatbin)</td>
+                <td>RTX 20-series (<code>sm_75</code>), RTX 30-series (<code>sm_86</code>), RTX 40-series (<code>sm_89</code>), RTX 50-series (<code>sm_120</code>)</td>
+                <td><span class="tag">CUDA</span></td>
+              </tr>
+              <tr>
+                <td>CPU-Only (Intel / AMD)</td>
+                <td>x86_64 AVX2 + FMA runtime detection with automatic scalar fallback</td>
+                <td><span class="tag">Supported</span></td>
+              </tr>
+              <tr>
+                <td>Model Architectures</td>
+                <td><code>llama</code>, <code>qwen2</code>, <code>qwen3</code>, <code>spark2_5</code>, <code>gemma</code>, <code>gemma2</code>, <code>gemma3</code>, <code>phi3</code>, <code>mistral</code>, <code>starcoder2</code>, <code>granite</code>, <code>olmo2</code></td>
+                <td><span class="tag">GGUF v3</span></td>
+              </tr>
+              <tr>
+                <td>Quantizations</td>
+                <td><code>F32</code>, <code>F16</code>, <code>BF16</code>, <code>Q8_0</code>, <code>Q4_0</code>, <code>Q4_K</code> (<code>Q4_K_M</code> / <code>Q4_K_S</code>), <code>Q6_K</code></td>
+                <td><span class="tag">Supported</span></td>
+              </tr>
+              <tr>
+                <td>GTX 10-series (Pascal)</td>
+                <td>Runs via System RAM + CPU on CUDA 13.5 builds (or build with CUDA 12.x &amp; <code>CUDA_ARCH=sm_61</code>)</td>
+                <td><span class="tag orange">CPU Fallback</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <div class="container">
+        <h2>Quick Start</h2>
+        <p class="section-sub">
+          Install the Windows NSIS setup executable or build directly from source with Cargo.
+        </p>
+        <div class="two-col">
+          <div class="card">
+            <h3>Run CLI / Local Server</h3>
+            <pre><code># Interactive CLI REPL
+.\target\release\ferrollama.exe -m models\model.gguf --ngl 99
+
+# OpenAI-compatible HTTP + MCP server
+.\target\release\ferrollama.exe -m models\model.gguf `
+  --ngl 99 --ctx 11000 --serve 8080</code></pre>
+          </div>
+          <div class="card">
+            <h3>Build From Source</h3>
+            <pre><code># Run workspace unit tests
+cargo test --workspace --features cuda
+
+# Build Windows NSIS installer
+Set-Location src-tauri
+cargo tauri build -- --features cuda</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="openclaw" class="section">
+      <div class="container">
+        <h2>Connect OpenClaw</h2>
+        <p class="section-sub">
+          FerroLlama exposes standard <code>openai-completions</code>, <code>llama-server</code> (<code>/props</code>, <code>/slots</code>), and tool-calling (<code>tools</code>, <code>tool_choice</code>, <code>finish_reason: "tool_calls"</code>) endpoints on <code>http://127.0.0.1:8080/v1</code>.
+        </p>
+        <div class="card">
+          <h3>openclaw.json provider snippet</h3>
+          <pre><code>{
+  "models": {
+    "providers": {
+      "llama-cpp": {
+        "baseUrl": "http://127.0.0.1:8080/v1",
+        "auth": "none",
+        "api": "openai-completions",
+        "request": { "allowPrivateNetwork": true },
+        "models": [
+          {
+            "id": "Qwen2.5-Coder-1.5B-Uncensored-DPO.Q4_K_M",
+            "name": "Qwen2.5-Coder-1.5B-Uncensored-DPO.Q4_K_M",
+            "input": ["text"],
+            "contextWindow": 16384,
+            "maxTokens": 2048
+          }
+        ]
+      }
+    }
+  }
+}</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <img class="footer-logo" src="logo-horizontal.png" alt="FerroLlama" />
+      <span>MIT License · Built in Rust &amp; CUDA · <a href="https://github.com/Gibberlin/rust-cuda-server" target="_blank" rel="noopener">GitHub Repository</a></span>
+    </div>
+  </footer>
+</body>
+</html>
